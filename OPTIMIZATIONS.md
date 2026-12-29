@@ -52,6 +52,28 @@ Cold-start weight loading (`--weights-dir`): `mmap=True` without redundant SHA-2
 
 Unit tests: **25/25 passing** (~5.1 s, down from 17.1 s before caching/real RoPE).
 
+### Real-Music Evaluation (`MUSDB18-7s` preview, studio stems)
+
+Evaluated against ground-truth stems from the 7-second `MUSDB18` test preview (`musdb`, 44.1 kHz stereo). Absolute cSDR is lower than the full-length uncompressed `MUSDB18-HQ` paper figure (14.97 dB) because the preview uses AAC-compressed 6.8 s excerpts and `high` uses 2× overlap; the relative deltas between precisions are directly comparable.
+
+**`v1-Large` (`high`, 3 passes, 10 test tracks = 68 s audio):**
+
+| Precision | Time | Speedup | med-cSDR Avg | `vocals` | `drums` | `bass` | `other` | whole-SDR Avg | SNR vs. `bf16` |
+|---|---|---|---|---|---|---|---|---|---|
+| `bf16` | 416.11 s (0.16× RT) | 1.00× | 11.90 dB | 15.35 | 13.87 | 8.96 | 9.44 | 11.51 dB | — |
+| **`fp8`** | **198.42 s (0.34× RT)** | **2.10×** | **11.91 dB (+0.01)** | 15.28 | 13.83 | 8.98 | 9.55 | **11.50 dB (−0.01)** | 29.5–36.8 dB |
+| `nvfp4` | **177.94 s (0.38× RT)** | **2.34×** | 11.74 dB (−0.16) | 15.17 | 13.50 | 8.64 | 9.66 | 11.32 dB (−0.19) | 20.0–27.7 dB |
+
+**`v1-Small` (`medium`, all 50 test tracks = 340 s audio):**
+
+| Precision | Time | Speedup | med-cSDR Avg | `vocals` | `drums` | `bass` | `other` | whole-SDR Avg | SNR vs. `bf16` |
+|---|---|---|---|---|---|---|---|---|---|
+| `bf16` | 79.45 s (4.28× RT) | 1.00× | 11.29 dB | 12.67 | 12.58 | 10.97 | 8.94 | 10.92 dB | — |
+| **`fp8`** | **59.43 s (5.72× RT)** | **1.34×** | **11.26 dB (−0.03)** | **12.67** | 12.54 | 10.93 | 8.91 | **10.89 dB (−0.03)** | 30.9–35.8 dB |
+| `nvfp4` | 125.18 s (2.72× RT) | 0.63× | 11.06 dB (−0.23) | 12.55 | 12.37 | 10.66 | 8.65 | 10.72 dB (−0.20) | 22.3–26.3 dB |
+
+Recommendation: use **`--precision fp8`** as the default across all models (`+0.01 / −0.03 dB` delta vs. `bf16`). Use **`--precision nvfp4`** only for `v1-Large` (1.12× faster than `fp8` for −0.16 dB med-cSDR) and `dereverb-v1-Large`; avoid `nvfp4` on `v1-Small`, where sustained runs are slower than `fp8`.
+
 ## What Changed
 
 ### Lossless optimizations (always enabled)
