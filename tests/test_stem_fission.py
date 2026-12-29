@@ -172,6 +172,31 @@ class StemSeparatorTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "at least one stem"):
             StemSeparator.from_pretrained("v1-Small", stems=[])
 
+    def test_custom_fade_seconds_and_no_edge_pad(self) -> None:
+        separator = StemSeparator(
+            NoFeatures(), {("a",): Identity()}, ["a"], extend_edges=False, fade_seconds=2.0
+        )
+        for samples in (1, SAMPLE_RATE * 3, CHUNK_LENGTH, CHUNK_LENGTH * 3 + 1234):
+            with self.subTest(samples=samples):
+                song = torch.randn(2, samples)
+                torch.testing.assert_close(separator.separate(song, SAMPLE_RATE)["a"], song)
+
+        # Verify custom fade uses fewer chunks than 4x overlap and stays continuous.
+        counter_fast = Counter()
+        fast = StemSeparator(NoFeatures(), {("a",): counter_fast}, ["a"], extend_edges=False, fade_seconds=2.0)
+        counter_ref = Counter()
+        ref = StemSeparator(NoFeatures(), {("a",): counter_ref}, ["a"], extend_edges=True, overlap=4)
+        song = torch.randn(2, 34 * SAMPLE_RATE)
+        out_fast = fast.separate(song, SAMPLE_RATE)["a"]
+        _ = ref.separate(song, SAMPLE_RATE)
+        self.assertLess(counter_fast.chunks, counter_ref.chunks // 2)
+        self.assertLess(out_fast.diff().abs().max(), 1e-3)
+
+        with self.assertRaisesRegex(ValueError, "passes must be >= 1"):
+            StemSeparator.from_pretrained("v1-Small", passes=0)
+        with self.assertRaisesRegex(ValueError, "fade_seconds must be in"):
+            StemSeparator.from_pretrained("v1-Small", fade_seconds=8.0)
+
 
 class ModelsTest(unittest.TestCase):
     def test_download_access_error_explains_local_weights(self) -> None:

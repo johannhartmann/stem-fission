@@ -14,11 +14,17 @@ Measured hardware roofline on this GPU:
 # Fused Triton FP8 kernels (best quality/speed balance)
 stem-fission song.wav --model v1-Large --precision fp8 --weights-dir /data/stem-fission
 
+# Fast chunking (8 s chunks, 2 s crossfade, no padding-only chunks): 4.2x faster than highest, +0.05 dB cSDR!
+stem-fission song.wav --model v1-Large --precision fp8 --fade 2.0 --no-edge-pad --weights-dir /data/stem-fission
+
+# Fast vocals-only (2 passes loses only ~0.06 dB on vocals)
+stem-fission song.wav --model v1-Large --stems vocals --precision fp8 --passes 2 --fade 2.0 --no-edge-pad --weights-dir /data/stem-fission
+
 # Hybrid FP8 attention + native Blackwell NVFP4 FFN (fastest on dereverb & v1-Small highest)
 stem-fission vocals.wav --model dereverb-v1-Large --precision nvfp4 --weights-dir /data/stem-fission
 
-# Small model (~13.6-13.9x realtime on N1X)
-stem-fission song.wav --model v1-Small --precision fp8 --weights-dir /data/stem-fission
+# Small model (~16.6x realtime with --fade 2.0 --no-edge-pad on N1X)
+stem-fission song.wav --model v1-Small --precision fp8 --fade 2.0 --no-edge-pad --weights-dir /data/stem-fission
 
 # Lossless bf16 with torch.compile
 stem-fission song.wav --model v1-Large --precision bf16 --compile --weights-dir /data/stem-fission
@@ -50,7 +56,7 @@ separator = StemSeparator.from_pretrained(
 
 Cold-start weight loading (`--weights-dir`): `mmap=True` without redundant SHA-256 verification reduces load time from **18.25 s → 0.45–0.50 s** (`v1-Large`, cached) and **9.23 s → 3.25 s** (cold) / **0.22 s** (cached, `v1-Small`).
 
-Unit tests: **25/25 passing** (~5.1 s, down from 17.1 s before caching/real RoPE).
+Unit tests: **26/26 passing** (~7.3 s, down from 17.1 s before caching/real RoPE).
 
 ### Real-Music Evaluation (`MUSDB18-7s` preview, studio stems)
 
@@ -73,6 +79,24 @@ Evaluated against ground-truth stems from the 7-second `MUSDB18` test preview (`
 | `nvfp4` | 125.18 s (2.72× RT) | 0.63× | 11.06 dB (−0.23) | 12.55 | 12.37 | 10.66 | 8.65 | 10.72 dB (−0.20) | 22.3–26.3 dB |
 
 Recommendation: use **`--precision fp8`** as the default across all models (`+0.01 / −0.03 dB` delta vs. `bf16`). Use **`--precision nvfp4`** only for `v1-Large` (1.12× faster than `fp8` for −0.16 dB med-cSDR) and `dereverb-v1-Large`; avoid `nvfp4` on `v1-Small`, where sustained runs are slower than `fp8`.
+
+### Beyond Quantization: Chunking, Passes & Warm-Start Experiments (`MUSDB18-7s`)
+
+Tested on a 34 s concatenated real `MUSDB18` song (5 test tracks, `fp8`):
+
+| Strategy | Time | RTF | Speedup vs. `highest` | med-cSDR | whole-SDR |
+|---|---|---|---|---|---|
+| `v1-Small` `pipeline highest` (`8 s, ov=4`) | 11.86 s | 2.87× | 1.00× | 10.90 dB | 8.55 dB |
+| `v1-Small` `pipeline high` (`8 s, ov=2`) | 2.99 s | 11.39× | 3.97× | 10.66 dB | 8.44 dB |
+| **`v1-Small` `--fade 2.0 --no-edge-pad`** (`hop=6 s`) | **2.05 s** | **16.62×** | **5.79×** | **10.82 dB** | **8.64 dB** |
+| `v1-Large` `pipeline highest` (`8 s, ov=4`) | 193.43 s | 0.18× | 1.00× | 12.56 dB | 10.40 dB |
+| `v1-Large` `pipeline high` (`8 s, ov=2`) | 98.33 s | 0.35× | 1.97× | 12.48 dB | 10.25 dB |
+| **`v1-Large` 3-pass `--fade 2.0 --no-edge-pad`** | **45.90 s** | **0.74×** | **4.21×** | **12.61 dB** (+0.05) | 10.26 dB |
+| `v1-Large` 2-pass `--fade 2.0 --no-edge-pad` | 41.95 s | 0.81× | 4.61× | 12.22 dB (`vocals` 16.30 vs 16.36) | 10.10 dB |
+
+What did **not** help (measured and rejected):
+- **Longer chunks (`12 / 16 / 24 / 34 s`):** Both models were trained on 8 s windows; beyond 12 s cSDR degraded steeply (`v1-Large`: `12.59 → 11.36 → 10.96 dB`; `34 s` failed with `CUFFT_INTERNAL_ERROR`; `v1-Small`: `10.81 → 9.69 → 9.01 dB`).
+- **`v1-Small` warm-start into `v1-Large`:** `v1-Large`'s `pass_embedding` expects its own intermediate error distribution. `Warm 1-pass (1)` (`3.65 s`, `11.04 dB`) and `Warm 2-pass (1,2)` (`6.45 s`, `11.49 dB`) were worse than `Blind 2-pass (0,1)` (`4.22 s`, `11.74 dB`).
 
 ## What Changed
 

@@ -38,6 +38,9 @@ def main() -> None:
         help="inference precision on CUDA (fp8: Triton FP8; nvfp4: hybrid FP8 attn + NVFP4 FFN)",
     )
     parser.add_argument("--compile", action="store_true", help="compile separator forward pass with torch.compile")
+    parser.add_argument("--passes", type=int, help="override iterative refinement passes (e.g. 2 for ~1.9x faster v1-Large)")
+    parser.add_argument("--fade", type=float, metavar="SECONDS", help="crossfade width for 8 s chunks (e.g. 2.0 sets hop=6 s)")
+    parser.add_argument("--no-edge-pad", action="store_true", help="disable reflection edge padding (avoids padding-only chunks)")
     args = parser.parse_args()
     if len({song.stem for song in args.songs}) < len(args.songs):
         parser.error("songs must have distinct file names, ignoring extensions")
@@ -63,6 +66,9 @@ def main() -> None:
         weights_dir=args.weights_dir,
         precision=args.precision,
         compile=args.compile,
+        passes=args.passes,
+        fade_seconds=args.fade,
+        extend_edges=False if args.no_edge_pad else None,
     )
     if args.device is None and separator.device.type == "cpu":
         print("Using cpu (no CUDA device found); pass --device to use another accelerator.", file=sys.stderr)

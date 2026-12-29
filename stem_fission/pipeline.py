@@ -46,6 +46,7 @@ class StemSeparator:
         extend_edges: bool = True,
         passes: int = 1,
         overlap: int = 2,
+        fade_seconds: float | None = None,
     ) -> None:
         self.encoder = encoder
         self.separators = separators
@@ -54,6 +55,7 @@ class StemSeparator:
         self.extend_edges = extend_edges
         self.passes = passes
         self.overlap = overlap
+        self.fade_seconds = fade_seconds
 
     @classmethod
     def from_pretrained(
@@ -67,6 +69,9 @@ class StemSeparator:
         weights_dir: str | Path | None = None,
         precision: str | None = None,
         compile: bool = False,
+        passes: int | None = None,
+        fade_seconds: float | None = None,
+        extend_edges: bool | None = None,
     ) -> "StemSeparator":
         """Loads a released model, downloading its weights on first use.
 
@@ -79,12 +84,25 @@ class StemSeparator:
             dtype: Defaults to bfloat16 on CUDA and to float32 otherwise.
             weights_dir: Directory that holds the weights or that they are downloaded to,
                 by default PyTorch's hub directory.
-            precision: Optional shortcut: "bf16" (default on CUDA) or "fp8" (fused Triton
-                FP8 separator blocks on CUDA with native float8_e4m3fn support).
+            precision: Optional shortcut: "bf16" (default on CUDA), "fp8" (fused Triton
+                FP8 separator blocks), or "nvfp4" (hybrid FP8 attention + NVFP4 FFN).
             compile: If True, compiles each separator's ``_transform`` with ``torch.compile``.
+            passes: Optional override for the number of iterative refinement passes (e.g. 2).
+            fade_seconds: Optional crossfade width in seconds for 8 s chunks (e.g. 2.0 sets
+                hop=6 s, eliminating redundant 50-75% overlap with comparable cSDR).
+            extend_edges: Optional override for reflection edge padding (False avoids extra
+                padding-only chunks at song boundaries).
         """
         spec = MODELS[model]
-        passes, overlap = QUALITY[spec.default_quality if quality is None else quality]
+        default_passes, overlap = QUALITY[spec.default_quality if quality is None else quality]
+        if passes is not None:
+            if passes < 1:
+                raise ValueError(f"passes must be >= 1, got {passes}")
+            default_passes = passes
+        if fade_seconds is not None and not (0.0 <= fade_seconds < CHUNK_LENGTH / SAMPLE_RATE):
+            raise ValueError(
+                f"fade_seconds must be in [0, {CHUNK_LENGTH / SAMPLE_RATE}), got {fade_seconds}"
+            )
         stems = spec.stems if stems is None else tuple(stems)
         if not stems:
             raise ValueError("stems must name at least one stem")
@@ -127,9 +145,10 @@ class StemSeparator:
             separators,
             stems,
             residual=spec.residual,
-            extend_edges=spec.extend_edges,
-            passes=passes,
+            extend_edges=spec.extend_edges if extend_edges is None else extend_edges,
+            passes=default_passes,
             overlap=overlap,
+            fade_seconds=fade_seconds,
         )
 
     @property
@@ -170,14 +189,21 @@ class StemSeparator:
     def _separate_song(self, mixture: Tensor) -> dict[str, Tensor]:
         """Separates ``mixture`` [channels, samples] at ``SAMPLE_RATE`` into stems of the same shape."""
         samples = mixture.shape[-1]
-        hop = CHUNK_LENGTH // self.overlap
+        if self.fade_seconds is not None:
+            fade = int(self.fade_seconds * SAMPLE_RATE)
+            hop = max(1, CHUNK_LENGTH - fade)
+        else:
+            fade = CHUNK_LENGTH // 10 if self.overlap > 1 else 0
+            hop = CHUNK_LENGTH // self.overlap
         margin = CHUNK_LENGTH - hop
         padding = margin if self.extend_edges and samples > 2 * margin else 0
         if self.extend_edges:
             starts = [*range(0, padding + samples, hop)]  # chunks that start after the song hold only padding
         else:
             last = max(0, samples - CHUNK_LENGTH)
-            starts = [*range(0, last, hop), last]
+            starts = [*range(0, last, hop)]
+            if not starts or starts[-1] != last:
+                starts.append(last)
         mixture = F.pad(mixture, (padding, padding), mode="reflect").to(self.device)
 
         names = [stem for stems in self.separators for stem in stems]
@@ -200,20 +226,21 @@ class StemSeparator:
 
         for idx, start in enumerate(starts):
             end = min(start + CHUNK_LENGTH, mixture.shape[-1])
-            window = self._window(end - start, first=start == 0, last=end == mixture.shape[-1])
+            window = self._window(end - start, first=start == 0, last=end == mixture.shape[-1], fade=fade)
             estimates = window * self._separate_chunk(mixture[:, start:end], features=precomputed.get(idx))
             total[..., start:end] += estimates
             weight[start:end] += window
         separated = (total / weight)[..., padding : padding + samples].cpu()
         return dict(zip(names, separated))
 
-    def _window(self, length: int, first: bool, last: bool) -> Tensor:
+    def _window(self, length: int, first: bool, last: bool, fade: int | None = None) -> Tensor:
         """Weights of a chunk, which fades in and out except at the ends of the song."""
-        fade = CHUNK_LENGTH // 10 if self.overlap > 1 else 0
+        if fade is None:
+            fade = CHUNK_LENGTH // 10 if self.overlap > 1 else 0
         window = torch.ones(length, device=self.device)
-        if not first:
+        if fade > 0 and not first:
             window[:fade] = torch.linspace(0, 1, fade, device=self.device)[:length]
-        if not last:
+        if fade > 0 and not last:
             window[length - fade :] = torch.linspace(1, 0, fade, device=self.device)
         return window
 
