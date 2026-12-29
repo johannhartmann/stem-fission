@@ -65,6 +65,8 @@ class StemSeparator:
         device: str | torch.device | None = None,
         dtype: torch.dtype | None = None,
         weights_dir: str | Path | None = None,
+        precision: str | None = None,
+        compile: bool = False,
     ) -> "StemSeparator":
         """Loads a released model, downloading its weights on first use.
 
@@ -77,6 +79,9 @@ class StemSeparator:
             dtype: Defaults to bfloat16 on CUDA and to float32 otherwise.
             weights_dir: Directory that holds the weights or that they are downloaded to,
                 by default PyTorch's hub directory.
+            precision: Optional shortcut: "bf16" (default on CUDA) or "fp8" (fused Triton
+                FP8 separator blocks on CUDA with native float8_e4m3fn support).
+            compile: If True, compiles each separator's ``_transform`` with ``torch.compile``.
         """
         spec = MODELS[model]
         passes, overlap = QUALITY[spec.default_quality if quality is None else quality]
@@ -86,7 +91,16 @@ class StemSeparator:
         if unknown := set(stems) - set(spec.stems):
             raise ValueError(f"{model} separates {', '.join(spec.stems)}, not {', '.join(sorted(unknown))}")
         device = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
-        dtype = dtype or (torch.bfloat16 if device.type == "cuda" else torch.float32)
+        if precision == "fp8":
+            if device.type != "cuda":
+                raise ValueError("precision='fp8' requires a CUDA device")
+            dtype = dtype or torch.bfloat16
+        elif precision == "bf16":
+            dtype = dtype or torch.bfloat16
+        elif precision is not None:
+            raise ValueError(f"unsupported precision {precision!r}, expected 'bf16' or 'fp8'")
+        else:
+            dtype = dtype or (torch.bfloat16 if device.type == "cuda" else torch.float32)
 
         load = partial(load_pretrained, device=device, dtype=dtype, weights_dir=weights_dir)
         encoder = load(AudioEncoder, spec.encoder, spec.encoder_weights)
@@ -95,6 +109,14 @@ class StemSeparator:
             for names, weights in spec.separator_weights.items()
             if spec.residual in stems or not set(names).isdisjoint(stems)
         }
+        if precision == "fp8":
+            from stem_fission.fast_fp8 import convert_separator_to_fp8
+
+            for separator in separators.values():
+                convert_separator_to_fp8(separator)
+        if compile:
+            for separator in separators.values():
+                separator._transform = torch.compile(separator._transform, mode="default")
         return cls(
             encoder,
             separators,
@@ -151,18 +173,19 @@ class StemSeparator:
         else:
             last = max(0, samples - CHUNK_LENGTH)
             starts = [*range(0, last, hop), last]
-        mixture = F.pad(mixture, (padding, padding), mode="reflect")
+        mixture = F.pad(mixture, (padding, padding), mode="reflect").to(self.device)
 
         names = [stem for stems in self.separators for stem in stems]
-        total = torch.zeros(len(names), *mixture.shape)
-        weight = torch.zeros(mixture.shape[-1])
+        total = torch.zeros(len(names), *mixture.shape, device=self.device)
+        weight = torch.zeros(mixture.shape[-1], device=self.device)
         for start in starts:
             end = min(start + CHUNK_LENGTH, mixture.shape[-1])
             window = self._window(end - start, first=start == 0, last=end == mixture.shape[-1])
-            estimates = window * self._separate_chunk(mixture[:, start:end].to(self.device))
-            total[..., start:end] += estimates.cpu()
-            weight[start:end] += window.cpu()
-        return dict(zip(names, (total / weight)[..., padding : padding + samples]))
+            estimates = window * self._separate_chunk(mixture[:, start:end])
+            total[..., start:end] += estimates
+            weight[start:end] += window
+        separated = (total / weight)[..., padding : padding + samples].cpu()
+        return dict(zip(names, separated))
 
     def _window(self, length: int, first: bool, last: bool) -> Tensor:
         """Weights of a chunk, which fades in and out except at the ends of the song."""

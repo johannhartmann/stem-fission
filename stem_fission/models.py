@@ -119,24 +119,29 @@ def load_pretrained(
     device: torch.device,
     dtype: torch.dtype,
     weights_dir: str | Path | None = None,
+    check_hash: bool = False,
 ) -> Module:
     """Builds ``module(config)`` with released weights, downloading them if they are not in ``weights_dir``."""
-    try:
-        state = torch.hub.load_state_dict_from_url(
-            f"{WEIGHTS_URL}/{weights}",
-            model_dir=None if weights_dir is None else str(weights_dir),
-            map_location="cpu",
-            check_hash=True,
-            weights_only=True,
-        )
-    except HTTPError as error:
-        if error.code in (401, 403):
-            error.add_note(
-                f"Access denied for {weights}. Automatic downloads are anonymous. "
-                "If you have access, download the weights with the hf CLI and point "
-                "--weights-dir (weights_dir in Python) to the directory containing them."
+    local_path = None if weights_dir is None else Path(weights_dir) / weights
+    if local_path is not None and local_path.is_file() and not check_hash:
+        state = torch.load(local_path, map_location="cpu", weights_only=True, mmap=True)
+    else:
+        try:
+            state = torch.hub.load_state_dict_from_url(
+                f"{WEIGHTS_URL}/{weights}",
+                model_dir=None if weights_dir is None else str(weights_dir),
+                map_location="cpu",
+                check_hash=True,
+                weights_only=True,
             )
-        raise
+        except HTTPError as error:
+            if error.code in (401, 403):
+                error.add_note(
+                    f"Access denied for {weights}. Automatic downloads are anonymous. "
+                    "If you have access, download the weights with the hf CLI and point "
+                    "--weights-dir (weights_dir in Python) to the directory containing them."
+                )
+            raise
     with torch.device("meta"):
         model = module(config)
     model.load_state_dict({name: tensor.to(device, dtype) for name, tensor in state.items()}, assign=True)

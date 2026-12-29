@@ -296,7 +296,7 @@ class Separator(nn.Module):
     def _estimate(self, sources: Tensor, residuals: list[Tensor], embedding: Tensor | None = None) -> Tensor:
         """Masks ``sources`` [batch, inputs, channels, samples] into [batch, outputs, channels, samples]."""
         batch, inputs, channels, samples = sources.shape
-        window = torch.hann_window(N_FFT, device=sources.device)
+        window = _hann_window(N_FFT, sources.device)
         spectrum = torch.stft(sources.flatten(0, 2), N_FFT, HOP_LENGTH, window=window, return_complex=True)
         spectrum = spectrum.transpose(1, 2).unflatten(0, (batch, inputs, channels))
 
@@ -336,6 +336,20 @@ def _add_residual(x: Tensor, residual: Tensor) -> Tensor:
     return x + F.pad(residual, (0, 0, 0, 0, 0, x.shape[1] - residual.shape[1]))
 
 
+_WINDOW_CACHE: dict[tuple[int, torch.device], Tensor] = {}
+_ROTARY_CACHE: dict[tuple[int, torch.device], Tensor] = {}
+
+
+def _hann_window(n_fft: int, device: torch.device) -> Tensor:
+    key = (n_fft, device)
+    if key not in _WINDOW_CACHE:
+        _WINDOW_CACHE[key] = torch.hann_window(n_fft, device=device)
+    return _WINDOW_CACHE[key]
+
+
 def _rotary(length: int, device: torch.device) -> Tensor:
-    frequencies = 10000 ** (-torch.arange(0, HEAD_DIM, 2, device=device) / HEAD_DIM)
-    return rotary_embedding(torch.outer(torch.arange(length, device=device), frequencies))
+    key = (length, device)
+    if key not in _ROTARY_CACHE:
+        frequencies = 10000 ** (-torch.arange(0, HEAD_DIM, 2, device=device) / HEAD_DIM)
+        _ROTARY_CACHE[key] = rotary_embedding(torch.outer(torch.arange(length, device=device), frequencies))
+    return _ROTARY_CACHE[key]

@@ -40,16 +40,25 @@ class EncoderConfig:
     loudest_channel: bool = False  # encode the louder channel instead of the mean of both
 
 
+_WINDOW_CACHE: dict[torch.device, Tensor] = {}
+_FILTER_CACHE: dict[torch.device, Tensor] = {}
+
+
 def log_mel_spectrogram(audio: Tensor) -> Tensor:
     """Maps mono ``audio`` [batch, samples] at ``SAMPLE_RATE`` to [batch, samples // HOP_LENGTH, N_MELS]."""
     padding = (N_FFT - HOP_LENGTH) // 2
     audio = F.pad(audio, (padding, padding), mode="reflect")
-    window = torch.hann_window(N_FFT, device=audio.device)
-    spectrum = torch.stft(audio, N_FFT, HOP_LENGTH, window=window, center=False, return_complex=True)
+    device = audio.device
+    if device not in _WINDOW_CACHE:
+        _WINDOW_CACHE[device] = torch.hann_window(N_FFT, device=device)
+    if device not in _FILTER_CACHE:
+        with device:
+            _FILTER_CACHE[device] = melscale_fbanks(
+                N_FFT // 2 + 1, 0.0, SAMPLE_RATE / 2, N_MELS, SAMPLE_RATE, "slaney", "slaney"
+            )
+    spectrum = torch.stft(audio, N_FFT, HOP_LENGTH, window=_WINDOW_CACHE[device], center=False, return_complex=True)
     magnitude = torch.view_as_real(spectrum).square().sum(-1).add(1e-9).sqrt()
-    with audio.device:
-        filters = melscale_fbanks(N_FFT // 2 + 1, 0.0, SAMPLE_RATE / 2, N_MELS, SAMPLE_RATE, "slaney", "slaney")
-    mel = magnitude.transpose(1, 2) @ filters
+    mel = magnitude.transpose(1, 2) @ _FILTER_CACHE[device]
     return (mel.clamp(min=1e-5).log() - MEL_MEAN) / MEL_STD
 
 
@@ -86,6 +95,7 @@ class AudioEncoder(nn.Module):
         self.patch_norm = nn.LayerNorm(config.dim)
         self.blocks = nn.ModuleList(EncoderBlock(config.dim, config.heads) for _ in range(config.depth))
         self.norm = nn.LayerNorm(config.dim)
+        self._rotary_cache: dict[tuple[int, torch.device], Tensor] = {}
 
     def forward(self, audio: Tensor) -> Tensor:
         """Encodes ``audio`` [batch, channels, samples] at the separator's sample rate.
@@ -123,12 +133,17 @@ class AudioEncoder(nn.Module):
 
         Half of each head encodes either axis, at frequencies of 1 to 112 turns over the grid.
         """
-        head_dim = self.config.dim // self.config.heads
-        exponents = torch.linspace(0, math.log2(112), head_dim // 4, device=device)
-        frequencies = torch.pi * 2**exponents
-        step = torch.linspace(-1, 1, steps, device=device)[:, None, None] * frequencies
-        patch = torch.linspace(-1, 1, PATCHES_PER_STEP, device=device)[None, :, None] * frequencies
-        return rotary_embedding(torch.cat(torch.broadcast_tensors(step, patch), dim=-1).flatten(0, 1))
+        key = (steps, device)
+        if key not in self._rotary_cache:
+            head_dim = self.config.dim // self.config.heads
+            exponents = torch.linspace(0, math.log2(112), head_dim // 4, device=device)
+            frequencies = torch.pi * 2**exponents
+            step = torch.linspace(-1, 1, steps, device=device)[:, None, None] * frequencies
+            patch = torch.linspace(-1, 1, PATCHES_PER_STEP, device=device)[None, :, None] * frequencies
+            self._rotary_cache[key] = rotary_embedding(
+                torch.cat(torch.broadcast_tensors(step, patch), dim=-1).flatten(0, 1)
+            )
+        return self._rotary_cache[key]
 
     def _pool(self, x: Tensor) -> Tensor:
         """Averages the channels of each patch down to ``POOLED_DIM`` and joins the patches of a step."""
