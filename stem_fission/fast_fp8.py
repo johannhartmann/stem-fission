@@ -16,8 +16,150 @@ import triton
 import triton.language as tl
 from torch import Tensor, nn
 from torch.nn import functional as F
+from torch.nn.attention import SDPBackend, sdpa_kernel
 
 from stem_fission import separator as sep_mod
+
+
+@triton.jit
+def _flash_attn_bias_fwd_kernel(
+    q_ptr,
+    k_ptr,
+    v_ptr,
+    b_ptr,
+    o_ptr,
+    H,
+    Q_LEN,
+    K_LEN,
+    stride_qb,
+    stride_qh,
+    stride_qq,
+    stride_qd,
+    stride_kb,
+    stride_kh,
+    stride_kk,
+    stride_kd,
+    stride_vb,
+    stride_vh,
+    stride_vk,
+    stride_vd,
+    stride_bh,
+    stride_bq,
+    stride_bk,
+    stride_ob,
+    stride_oh,
+    stride_oq,
+    stride_od,
+    sm_scale,
+    D: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    EVEN_D: tl.constexpr,
+):
+    pid_m = tl.program_id(0)
+    pid_bh = tl.program_id(1)
+    pid_b = pid_bh // H
+    pid_h = pid_bh % H
+
+    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    offs_d = tl.arange(0, BLOCK_D)
+    mask_m = offs_m < Q_LEN
+    mask_d = offs_d < D
+
+    q_ptrs = q_ptr + pid_b * stride_qb + pid_h * stride_qh + offs_m[:, None] * stride_qq + offs_d[None, :] * stride_qd
+    if EVEN_D:
+        q = tl.load(q_ptrs, mask=mask_m[:, None], other=0.0)
+    else:
+        q = tl.load(q_ptrs, mask=mask_m[:, None] & mask_d[None, :], other=0.0)
+
+    qk_scale = sm_scale * 1.4426950408889634
+    q = (q.to(tl.float32) * qk_scale).to(q.dtype)
+
+    m_i = tl.full([BLOCK_M], float("-inf"), dtype=tl.float32)
+    l_i = tl.zeros([BLOCK_M], dtype=tl.float32)
+    acc = tl.zeros([BLOCK_M, BLOCK_D], dtype=tl.float32)
+
+    b_base = b_ptr + pid_h * stride_bh
+    k_base = k_ptr + pid_b * stride_kb + pid_h * stride_kh
+    v_base = v_ptr + pid_b * stride_vb + pid_h * stride_vh
+
+    for start_n in range(0, K_LEN, BLOCK_N):
+        offs_n = start_n + tl.arange(0, BLOCK_N)
+        mask_n = offs_n < K_LEN
+
+        if EVEN_D:
+            k = tl.load(
+                k_base + offs_n[None, :] * stride_kk + offs_d[:, None] * stride_kd,
+                mask=mask_n[None, :],
+                other=0.0,
+            )
+            v = tl.load(
+                v_base + offs_n[:, None] * stride_vk + offs_d[None, :] * stride_vd,
+                mask=mask_n[:, None],
+                other=0.0,
+            )
+        else:
+            k = tl.load(
+                k_base + offs_n[None, :] * stride_kk + offs_d[:, None] * stride_kd,
+                mask=mask_n[None, :] & mask_d[:, None],
+                other=0.0,
+            )
+            v = tl.load(
+                v_base + offs_n[:, None] * stride_vk + offs_d[None, :] * stride_vd,
+                mask=mask_n[:, None] & mask_d[None, :],
+                other=0.0,
+            )
+
+        qk = tl.dot(q, k)
+        bias = tl.load(
+            b_base + offs_m[:, None] * stride_bq + offs_n[None, :] * stride_bk,
+            mask=mask_m[:, None] & mask_n[None, :],
+            other=0.0,
+        ).to(tl.float32)
+        qk = qk + bias * 1.4426950408889634
+        qk = tl.where(mask_n[None, :], qk, float("-inf"))
+
+        m_ij = tl.maximum(m_i, tl.max(qk, 1))
+        p = tl.math.exp2(qk - m_ij[:, None])
+        alpha = tl.math.exp2(m_i - m_ij)
+        l_i = l_i * alpha + tl.sum(p, 1)
+        acc = acc * alpha[:, None] + tl.dot(p.to(v.dtype), v)
+        m_i = m_ij
+
+    acc = acc / l_i[:, None]
+    o_ptrs = o_ptr + pid_b * stride_ob + pid_h * stride_oh + offs_m[:, None] * stride_oq + offs_d[None, :] * stride_od
+    if EVEN_D:
+        tl.store(o_ptrs, acc.to(o_ptr.dtype.element_ty), mask=mask_m[:, None])
+    else:
+        tl.store(o_ptrs, acc.to(o_ptr.dtype.element_ty), mask=mask_m[:, None] & mask_d[None, :])
+
+
+def triton_flash_attention_bias(q: Tensor, k: Tensor, v: Tensor, bias: Tensor) -> Tensor:
+    """FlashAttention forward pass supporting a shared 3D learned bias ``[H, Q, K]``.
+
+    Supports broadcast ``q`` of shape ``[1, H, Q, D]`` (``stride_qb == 0``) to avoid
+    materializing redundant copies of constant spectral queries.
+    """
+    b_dim, heads, k_len, head_dim = k.shape
+    q_len = q.shape[2]
+    block_d = max(16, triton.next_power_of_2(head_dim))
+    out = torch.empty((b_dim, heads, q_len, head_dim), device=k.device, dtype=k.dtype)
+    q_stride_b = 0 if q.shape[0] == 1 else q.stride(0)
+    grid = (triton.cdiv(q_len, 128), b_dim * heads)
+    _flash_attn_bias_fwd_kernel[grid](
+        q, k, v, bias, out,
+        heads, q_len, k_len,
+        q_stride_b, q.stride(1), q.stride(2), q.stride(3),
+        k.stride(0), k.stride(1), k.stride(2), k.stride(3),
+        v.stride(0), v.stride(1), v.stride(2), v.stride(3),
+        bias.stride(0), bias.stride(1), bias.stride(2),
+        out.stride(0), out.stride(1), out.stride(2), out.stride(3),
+        head_dim ** -0.5,
+        D=head_dim, BLOCK_D=block_d, BLOCK_M=128, BLOCK_N=64, EVEN_D=(head_dim == block_d),
+        num_warps=4, num_stages=2,
+    )
+    return out
 
 
 @triton.jit
@@ -461,8 +603,16 @@ class FusedFP8TransformerBlock(nn.Module):
             BLOCK_M=128, BLOCK_K=128, GROUP_M=8, num_stages=3, num_warps=8,
         )
 
-        # 3. FlashAttention.
-        att = F.scaled_dot_product_attention(q, k, v, attn_mask=self.bias)
+        # 3. Backend-tuned SDPA (4D bias unlocks cuDNN on Blackwell; Flash wins on long time axes).
+        if self.bias is not None:
+            with sdpa_kernel(SDPBackend.CUDNN_ATTENTION):
+                att = F.scaled_dot_product_attention(q, k, v, attn_mask=self.bias.unsqueeze(0))
+        elif length > 256:
+            with sdpa_kernel(SDPBackend.FLASH_ATTENTION):
+                att = F.scaled_dot_product_attention(q, k, v)
+        else:
+            with sdpa_kernel(SDPBackend.CUDNN_ATTENTION):
+                att = F.scaled_dot_product_attention(q, k, v)
         if self.value_gain is not None:
             att = att + self.value_gain * v
 
@@ -535,10 +685,75 @@ class FusedFP8TransformerBlock(nn.Module):
         return out.view(b_all, length, dim)
 
 
+@triton.jit
+def _swiglu_bf16_kernel(
+    vg_ptr,
+    out_ptr,
+    H: tl.constexpr,
+    stride_vgm,
+    stride_om,
+    BLOCK_H: tl.constexpr,
+):
+    row = tl.program_id(0)
+    cols = tl.arange(0, BLOCK_H)
+    mask = cols < H
+    base = vg_ptr + row * stride_vgm
+    val = tl.load(base + cols, mask=mask, other=0.0).to(tl.float32)
+    gate = tl.load(base + H + cols, mask=mask, other=0.0).to(tl.float32)
+    y = (val * gate * tl.sigmoid(gate)).to(tl.bfloat16)
+    tl.store(out_ptr + row * stride_om + cols, y, mask=mask)
+
+
+class TritonSpectralAttention(nn.Module):
+    """Drop-in replacement for :class:`stem_fission.separator.SpectralAttention`.
+
+    Uses Triton FlashBias (``stride_qb=0``) for the learned-bias cross-attention and a
+    fused lossless ``bf16`` SwiGLU kernel for the FFN so the final layer before the
+    complex STFT mask retains full ``bf16`` precision (avoiding 13-20 dB SNR loss).
+    """
+
+    def __init__(self, orig: sep_mod.SpectralAttention) -> None:
+        super().__init__()
+        self.heads = orig.heads
+        self.queries = orig.queries
+        self.bias = orig.bias
+        self.norm = orig.norm
+        self.key_value = orig.key_value
+        self.out = orig.out
+        self.feed_forward_norm = orig.feed_forward_norm
+        self.feed_forward_in = orig.feed_forward_in
+        self.feed_forward_out = orig.feed_forward_out
+
+    def forward(self, x: Tensor) -> Tensor:
+        batch, frames, _, _ = x.shape
+        key_value = self.key_value(self.norm(x)).flatten(0, 1).unflatten(-1, (self.heads, 2, -1))
+        k, v = key_value.permute(3, 0, 2, 1, 4)
+        y = triton_flash_attention_bias(self.queries.unsqueeze(0), k, v, self.bias)
+        y = self.out(y.transpose(1, 2).flatten(-2)).unflatten(0, (batch, frames))
+
+        vg = self.feed_forward_in(self.feed_forward_norm(y))
+        q_len, h2 = vg.shape[2], vg.shape[3]
+        h_dim = h2 // 2
+        m = batch * frames * q_len
+        h = torch.empty((m, h_dim), device=x.device, dtype=vg.dtype)
+        _swiglu_bf16_kernel[(m,)](
+            vg.view(m, h2),
+            h,
+            h_dim,
+            h2,
+            h_dim,
+            BLOCK_H=triton.next_power_of_2(h_dim),
+            num_warps=1,
+        )
+        return y + self.feed_forward_out(h).view(batch, frames, q_len, -1)
+
+
 def convert_separator_to_fp8(separator: sep_mod.Separator) -> sep_mod.Separator:
-    """Replaces axial transformer blocks of ``separator`` with fused Triton FP8 blocks."""
+    """Replaces axial transformer blocks and spectral attention of ``separator`` with fused Triton kernels."""
     rotary_cache: dict[tuple[int, torch.device], tuple[Tensor, Tensor]] = {}
     for layer in separator.layers:
         layer.time = FusedFP8TransformerBlock(layer.time, rotary_cache)
         layer.band = FusedFP8TransformerBlock(layer.band, rotary_cache)
+    separator.encoder.attention = TritonSpectralAttention(separator.encoder.attention)
+    separator.decoder.attention = TritonSpectralAttention(separator.decoder.attention)
     return separator

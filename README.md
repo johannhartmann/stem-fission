@@ -60,6 +60,14 @@ stem-fission vocals.wav --model dereverb-v1-Large
 
 `stem-fission --help` lists all options.
 
+## Fast Inference (Fork Optimizations)
+
+This fork includes lossless optimizations (real-valued RoPE, tensor/table caching, `mmap` local weight loading, 4D-bias `CUDNN_ATTENTION`, GPU chunk accumulation, and batched `AudioEncoder`) plus fused Triton FP8 kernels for Hopper/Blackwell GPUs (`--precision fp8`) and opt-in `--compile`. See [OPTIMIZATIONS.md](OPTIMIZATIONS.md) for benchmarks, SNR measurements, and implementation details.
+
+```bash
+stem-fission song.wav --model v1-Large --precision fp8 --weights-dir /data/stem-fission
+```
+
 ## Programmatic Usage
 
 To use Stem Fission in Python, run `uv add` in your project directory.

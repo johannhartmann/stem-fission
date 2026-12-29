@@ -79,7 +79,10 @@ class Attention(nn.Module):
         x = self.norm(x)
         q, k, v = self.qkv(x).unflatten(-1, (3, self.heads, HEAD_DIM)).permute(2, 0, 3, 1, 4)
         attended = F.scaled_dot_product_attention(
-            apply_rotary(q, rotary), apply_rotary(k, rotary), v, attn_mask=self.bias
+            apply_rotary(q, rotary),
+            apply_rotary(k, rotary),
+            v,
+            attn_mask=None if self.bias is None else self.bias.unsqueeze(0),
         )
         if self.value_gain is not None:
             attended = attended + self.value_gain * v
@@ -190,7 +193,7 @@ class SpectralAttention(nn.Module):
         key_value = self.key_value(self.norm(x)).flatten(0, 1).unflatten(-1, (self.heads, 2, -1))
         k, v = key_value.permute(3, 0, 2, 1, 4)
         q = self.queries.expand(batch * frames, -1, -1, -1)
-        x = F.scaled_dot_product_attention(q, k, v, attn_mask=self.bias)
+        x = F.scaled_dot_product_attention(q, k, v, attn_mask=self.bias.unsqueeze(0))
         x = self.out(x.transpose(1, 2).flatten(-2)).unflatten(0, (batch, frames))
 
         value, gate = self.feed_forward_in(self.feed_forward_norm(x)).chunk(2, dim=-1)

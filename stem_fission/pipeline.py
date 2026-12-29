@@ -178,10 +178,25 @@ class StemSeparator:
         names = [stem for stems in self.separators for stem in stems]
         total = torch.zeros(len(names), *mixture.shape, device=self.device)
         weight = torch.zeros(mixture.shape[-1], device=self.device)
-        for start in starts:
+
+        # Batch the audio encoder across full-length chunks (lossless, ~1.4x faster encoder);
+        # keep separators at batch=1 for optimal L2 locality.
+        full_indices = [i for i, start in enumerate(starts) if start + CHUNK_LENGTH <= mixture.shape[-1]]
+        enc_batch = 4 if self.device.type == "cuda" else 1
+        precomputed: dict[int, Tensor] = {}
+        if len(full_indices) > 1 and enc_batch > 1:
+            for off in range(0, len(full_indices), enc_batch):
+                group = full_indices[off : off + enc_batch]
+                batch_chunks = torch.stack([mixture[:, starts[i] : starts[i] + CHUNK_LENGTH] for i in group])
+                batch_feats = self.encoder(batch_chunks)
+                if batch_feats is not None:
+                    for j, idx in enumerate(group):
+                        precomputed[idx] = batch_feats[j : j + 1]
+
+        for idx, start in enumerate(starts):
             end = min(start + CHUNK_LENGTH, mixture.shape[-1])
             window = self._window(end - start, first=start == 0, last=end == mixture.shape[-1])
-            estimates = window * self._separate_chunk(mixture[:, start:end])
+            estimates = window * self._separate_chunk(mixture[:, start:end], features=precomputed.get(idx))
             total[..., start:end] += estimates
             weight[start:end] += window
         separated = (total / weight)[..., padding : padding + samples].cpu()
@@ -197,11 +212,12 @@ class StemSeparator:
             window[length - fade :] = torch.linspace(1, 0, fade, device=self.device)
         return window
 
-    def _separate_chunk(self, chunk: Tensor) -> Tensor:
+    def _separate_chunk(self, chunk: Tensor, features: Tensor | None = None) -> Tensor:
         """Separates ``chunk`` [channels, samples] into [stems, channels, samples]."""
         samples = chunk.shape[-1]
         chunk = chunk.unsqueeze(0)
-        features = self.encoder(chunk)
+        if features is None:
+            features = self.encoder(chunk)
         mode = "reflect" if self.extend_edges and samples > CHUNK_LENGTH // 2 else "constant"
         chunk = F.pad(chunk, (0, CHUNK_LENGTH - samples), mode=mode)
         estimates = [separator(chunk, features, self.passes) for separator in self.separators.values()]
