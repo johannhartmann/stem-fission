@@ -140,3 +140,54 @@ What did **not** help (measured and rejected):
 | Chunk-batching `Separator` (`B=2, 4`) | `v1-Large`: `B=1` 777 ms/chunk vs. `B=2` 813 ms/chunk (L2 thrashing) | Rejected for separator |
 | Chunk-batching `AudioEncoder` (`B=4`) | **1.41–1.42× faster encoder** on both `v1-Small` and `v1-Large`, lossless | **Kept** |
 | `torch.compile` on `bf16` separator | ~1.2–1.5× faster after compile (with real RoPE), warm-up cost per shape | Kept as opt-in `--compile` |
+
+## Distillation & U-Net Pyramid Experiments (`exp/distill-pyramid`)
+
+This branch adds an optional `--student-ckpt STEM=PATH` loader (auto-inferring `refinement_passes` and symmetric U-Net `strides` from the checkpoint's `state_dict` keys, with `_effective_passes()` capping single-pass students to 1 pass even alongside 3-pass teachers) and evaluates single-pass + U-Net pyramid distillation of `v1-Large` (`vocals`) against the 3-pass teacher.
+
+### Usage
+
+```bash
+stem-fission song.wav \
+  --model v1-Large \
+  --stems vocals \
+  --student-ckpt vocals=/data/musdb18hq/distill_vocals/student_single_pyr4_best.pt \
+  --precision fp8 \
+  --fade 2.0 --no-edge-pad \
+  --weights-dir /data/stem-fission
+```
+
+Python API: `StemSeparator.from_pretrained(..., student_ckpts={"vocals": path})`.
+
+### Training Setup (Unified-Memory Safe)
+- Hardware constraint: shared 120 GB unified memory; training uses `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`, a hard `16.0 GB` CUDA cap (`torch.cuda.set_per_process_memory_fraction`), zero-copy disk-seek WAV slicing, `bf16` activations with `float32` master weights + AdamW, gradient accumulation (`ga=4`), and split gradient checkpointing (`layer.time`, 2-chunk `layer.band`, 200-frame `SpectralAttention`).
+- Observed peak memory: **`peak_r = 14.37 GB` / `rss = 17.32 GB`** (`single_pyr4`) and **`peak_r = 14.34 GB` / `rss = 17.11 GB`** (`single_flat`).
+- Loss: `0.5 * MR-STFT(pred, gt) + 0.5 * MR-STFT(pred, teacher_3pass)`.
+- First attempt at `single_pyr4` with `lr=1e-4` and `batch=1` diverged (`11.49 → 10.55 dB` at step 150) and was stopped; switching to `ga=4`, `lr=2e-5`, and `±2 dB` gain augmentation converged monotonically.
+
+### Results (`MUSDB18-HQ` `vocals`, 24 held-out active 8 s test windows, `fp8`)
+
+| Model | Strides | Eval (`fp8`, incl. encoder/I/O) | Speedup vs. 3-pass | `med-cSDR` | `whole-SDR` |
+|---|---|---:|---:|---:|---:|
+| Teacher `v1-Large` 3-pass | `(1,1,1,1,1,1,1,1)` | 2200.2 ms/chunk | 1.00× | **15.16 dB** | **15.04 dB** |
+| `single_flat` 1-pass (init / best) | `(1,1,1,1,1,1,1,1)` | 1126.4 ms/chunk | 1.95× | 14.55 dB | 14.50 dB |
+| `single_pyr4` 1-pass (preview POC, 15 tracks) | `(1,2,4,4,4,4,2,1)` | 468.0 ms/chunk (sep only) | 4.31× | 9.65 dB (from 6.36) | 8.96 dB |
+| `single_pyr4` 1-pass (HQ, `opt 100`, `ga=4`) | `(1,2,4,4,4,4,2,1)` | **644.4 ms/chunk** | **3.51×** | **11.63 dB** | **11.20 dB** |
+
+Progression during HQ fine-tuning:
+- `single_pyr4` (`bf16` eval, warm-started from `MUSDB18-7s` preview): `init 11.49 / 10.86` → `opt 40: 11.55 / 11.11` → `opt 80: 11.59 / 11.20` → **`opt 100: 11.66 / 11.22 dB`** (still improving, `fp8`: `11.63 / 11.20 dB`, −0.03 dB delta).
+- `single_flat` (`bf16` eval, from `v1-Large` pass 0): `init 14.61 / 14.53` → `opt 20: 14.46 / 14.47` → `opt 40: 14.54 / 14.55 dB` (`loss 0.495 → 0.285`).
+
+### End-to-End Full-Song CLI Verification (`AM Contra - Heart Peripheral`, 210.1 s)
+
+Run with `stem-fission --model v1-Large --stems vocals --precision fp8 --fade 2.0 --no-edge-pad` (wall-clock includes model load, batched `AudioEncoder`, and WAV I/O):
+
+| Run | Wall time | RTF | Speedup vs. 3-pass | `med-cSDR` | `whole-SDR` |
+|---|---:|---:|---:|---:|---:|
+| Teacher `v1-Large` 3-pass | 84.02 s | 2.50× RT | 1.00× | **16.05 dB** | **16.84 dB** |
+| **`student_flat` (1-pass)** | **43.41 s** | **4.84× RT** | **1.94×** | **15.59 dB (−0.46)** | **16.39 dB (−0.45)** |
+| `student_pyr4` (1-pass) | 35.17 s | 5.97× RT | 2.39× | 12.43 dB (−3.62) | 13.46 dB (−3.38) |
+
+Takeaway: for `vocals` with `v1-Large`, **1-pass flat** (`--passes 1` or `--student-ckpt` flat) already delivers **1.94×** end-to-end speedup (**4.84× RT**) for only **−0.46 dB** vs. 3-pass. On full songs, the pyramid separator (`single_pyr4`) is only **1.23×** faster end-to-end than `single_flat` (35.17 s vs. 43.41 s) because the shared `AudioEncoder`, `SpectralEncoder`/`SpectralDecoder`, and I/O become the dominant cost once the axial transformer shrinks below ~500 ms/chunk. Closing `single_pyr4`'s remaining ~3.2 dB gap would require multi-epoch HQ training well beyond 100 optimizer steps.
+
+Unit tests: **29/29 passing** (CPU-only, ~13.1 s).

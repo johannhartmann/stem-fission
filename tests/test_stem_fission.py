@@ -19,6 +19,7 @@ from torch import Tensor, nn
 from stem_fission import MODELS, QUALITY, StemSeparator, cli
 from stem_fission.audio import load_audio, save_wav
 from stem_fission.encoder import AudioEncoder, EncoderConfig
+from stem_fission.models import infer_separator_config, load_separator_checkpoint
 from stem_fission.pipeline import CHUNK_LENGTH
 from stem_fission.separator import HOP_LENGTH, SAMPLE_RATE, Separator, SeparatorConfig
 
@@ -197,6 +198,28 @@ class StemSeparatorTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "fade_seconds must be in"):
             StemSeparator.from_pretrained("v1-Small", fade_seconds=8.0)
 
+    def test_effective_passes_caps_single_pass_student(self) -> None:
+        seen: list[tuple[str, int]] = []
+
+        class RecordingSeparator(nn.Module):
+            def __init__(self, tag: str, refinement_passes: int) -> None:
+                super().__init__()
+                self.tag = tag
+                self.config = SeparatorConfig(stems=1, refinement_passes=refinement_passes, **SEPARATOR)
+
+            def forward(self, mixture: Tensor, features: None, passes: int) -> Tensor:
+                seen.append((self.tag, passes))
+                return mixture.unsqueeze(1)
+
+        separator = StemSeparator(
+            NoFeatures(),
+            {("vocals",): RecordingSeparator("student", 1), ("drums",): RecordingSeparator("teacher", 3)},
+            ["vocals", "drums"],
+            passes=3,
+        )
+        separator.separate(torch.randn(2, SAMPLE_RATE), SAMPLE_RATE)
+        self.assertEqual(seen, [("student", 1), ("teacher", 3)])
+
 
 class ModelsTest(unittest.TestCase):
     def test_download_access_error_explains_local_weights(self) -> None:
@@ -228,6 +251,27 @@ class ModelsTest(unittest.TestCase):
                 with self.subTest(name, quality=quality), patch("stem_fission.pipeline.load_pretrained"):
                     separator = StemSeparator.from_pretrained(name, quality=quality)
                     self.assertEqual((separator.passes, separator.overlap), QUALITY[quality or default])
+
+    def test_student_checkpoint_infers_flat_and_pyramid_configs(self) -> None:
+        base = SeparatorConfig(stems=1, refinement_passes=3, **SEPARATOR)
+        with tempfile.TemporaryDirectory() as directory:
+            for strides in ((1,) * 8, (1, 2, 4, 4, 4, 4, 2, 1)):
+                with self.subTest(strides=strides):
+                    cfg = SeparatorConfig(stems=1, refinement_passes=1, **{**SEPARATOR, "strides": strides})
+                    student = random_model(Separator, cfg)
+                    ckpt = Path(directory) / f"student_{max(strides)}.pt"
+                    torch.save(student.state_dict(), ckpt)
+                    inferred = infer_separator_config(base, torch.load(ckpt, map_location="cpu", weights_only=True))
+                    self.assertEqual(inferred.strides, strides)
+                    self.assertEqual(inferred.refinement_passes, 1)
+                    loaded = load_separator_checkpoint(base, ckpt, device=torch.device("cpu"), dtype=torch.float32)
+                    self.assertEqual(loaded.config.strides, strides)
+                    self.assertEqual(loaded.config.refinement_passes, 1)
+                    mixture, features = 0.1 * torch.randn(1, 2, SAMPLE_RATE), torch.randn(1, 100, 2, 1024)
+                    torch.testing.assert_close(loaded(mixture, features, passes=1), student(mixture, features, passes=1))
+
+        with self.assertRaisesRegex(ValueError, "only supports single-stem"):
+            StemSeparator.from_pretrained("v1-Small", student_ckpts={"vocals": "dummy.pt"}, device="cpu")
 
 
 class AudioTest(unittest.TestCase):
@@ -366,6 +410,18 @@ class CommandLineTest(unittest.TestCase):
         self.assertIn("--device", self.stderr.getvalue())
         self.run_cli(song, "--device", "cpu", "--output-dir", self.directory / "out")
         self.assertEqual(self.stderr.getvalue(), "")
+
+    def test_passes_student_ckpt_to_pipeline(self) -> None:
+        song = self.directory / "song.wav"
+        ckpt = self.directory / "vocals_student.pt"
+        save_wav(song, self.song, 44100)
+        ckpt.write_bytes(b"")
+        self.run_cli(song, "--stems", "vocals", "--student-ckpt", f"vocals={ckpt}", "--output-dir", self.directory / "out")
+        self.assertEqual(self.from_pretrained.call_args.kwargs["student_ckpts"], {"vocals": ckpt})
+        with self.assertRaises(SystemExit):
+            self.run_cli(song, "--student-ckpt", "badformat")
+        with self.assertRaises(SystemExit):
+            self.run_cli(song, "--student-ckpt", f"vocals={self.directory / 'missing.pt'}")
 
 
 if __name__ == "__main__":

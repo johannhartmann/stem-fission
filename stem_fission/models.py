@@ -111,6 +111,38 @@ MODELS = {
 }
 
 
+def infer_separator_config(base: SeparatorConfig, state: dict[str, torch.Tensor]) -> SeparatorConfig:
+    """Infers ``refinement_passes`` and symmetric U-Net ``strides`` from a separator checkpoint."""
+    from dataclasses import replace
+
+    passes = int(state["pass_embedding"].shape[0]) if "pass_embedding" in state else 0
+    adapter_indices = {int(k.split(".")[1]) for k in state if k.startswith("adapters.")}
+    n_layers = (max(adapter_indices) if adapter_indices else len(base.strides))
+    ds_indices = {int(k.split(".")[1]) for k in state if k.startswith("downsample.")}
+    levels = len(ds_indices)
+    strides = tuple(2 ** min(i, n_layers - 1 - i, levels) for i in range(n_layers))
+    return replace(base, strides=strides, refinement_passes=passes)
+
+
+def load_separator_checkpoint(
+    base: SeparatorConfig,
+    path: str | Path,
+    *,
+    device: torch.device,
+    dtype: torch.dtype,
+) -> nn.Module:
+    """Loads a local (possibly distilled/pyramid) separator checkpoint, inferring its config."""
+    from stem_fission.separator import Separator
+
+    ckpt_path = Path(path)
+    state = torch.load(ckpt_path, map_location="cpu", weights_only=True, mmap=True)
+    config = infer_separator_config(base, state)
+    with torch.device("meta"):
+        model = Separator(config)
+    model.load_state_dict({name: tensor.to(device, dtype) for name, tensor in state.items()}, assign=True)
+    return model.eval().requires_grad_(False)
+
+
 def load_pretrained(
     module: type[Module],
     config: EncoderConfig | SeparatorConfig,

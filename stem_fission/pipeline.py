@@ -15,7 +15,7 @@ import torchaudio
 from torch import Tensor
 
 from stem_fission.encoder import AudioEncoder
-from stem_fission.models import MODELS, load_pretrained
+from stem_fission.models import MODELS, load_pretrained, load_separator_checkpoint
 from stem_fission.separator import CHANNELS, SAMPLE_RATE, Separator
 
 CHUNK_LENGTH = 8 * SAMPLE_RATE
@@ -72,6 +72,7 @@ class StemSeparator:
         passes: int | None = None,
         fade_seconds: float | None = None,
         extend_edges: bool | None = None,
+        student_ckpts: dict[str, str | Path] | None = None,
     ) -> "StemSeparator":
         """Loads a released model, downloading its weights on first use.
 
@@ -92,6 +93,9 @@ class StemSeparator:
                 hop=6 s, eliminating redundant 50-75% overlap with comparable cSDR).
             extend_edges: Optional override for reflection edge padding (False avoids extra
                 padding-only chunks at song boundaries).
+            student_ckpts: Optional mapping from single stem name (e.g. ``"vocals"``) to a
+                local distilled/pyramid separator checkpoint path. Its ``strides`` and
+                ``refinement_passes`` are inferred automatically from the checkpoint.
         """
         spec = MODELS[model]
         default_passes, overlap = QUALITY[spec.default_quality if quality is None else quality]
@@ -120,13 +124,28 @@ class StemSeparator:
         else:
             dtype = dtype or (torch.bfloat16 if device.type == "cuda" else torch.float32)
 
+        student_ckpts = dict(student_ckpts) if student_ckpts else {}
+        if bad := set(student_ckpts) - {names[0] for names in spec.separator_weights if len(names) == 1}:
+            raise ValueError(
+                f"student_ckpts only supports single-stem separators of {model}, not {', '.join(sorted(bad))}"
+            )
         load = partial(load_pretrained, device=device, dtype=dtype, weights_dir=weights_dir)
         encoder = load(AudioEncoder, spec.encoder, spec.encoder_weights)
-        separators = {
-            names: load(Separator, spec.separator, weights)
-            for names, weights in spec.separator_weights.items()
-            if spec.residual in stems or not set(names).isdisjoint(stems)
-        }
+        separators = {}
+        for names, weights in spec.separator_weights.items():
+            if spec.residual in stems or not set(names).isdisjoint(stems):
+                if len(names) == 1 and names[0] in student_ckpts:
+                    separators[names] = load_separator_checkpoint(
+                        spec.separator, student_ckpts[names[0]], device=device, dtype=dtype
+                    )
+                else:
+                    separators[names] = load(Separator, spec.separator, weights)
+        if passes is None and separators and student_ckpts:
+            max_sep_passes = max(
+                (getattr(getattr(sep, "config", None), "refinement_passes", 0) or 1)
+                for sep in separators.values()
+            )
+            default_passes = min(default_passes, max_sep_passes)
         if precision == "fp8":
             from stem_fission.fast_fp8 import convert_separator_to_fp8
 
@@ -252,5 +271,14 @@ class StemSeparator:
             features = self.encoder(chunk)
         mode = "reflect" if self.extend_edges and samples > CHUNK_LENGTH // 2 else "constant"
         chunk = F.pad(chunk, (0, CHUNK_LENGTH - samples), mode=mode)
-        estimates = [separator(chunk, features, self.passes) for separator in self.separators.values()]
+        estimates = [
+            separator(chunk, features, self._effective_passes(separator))
+            for separator in self.separators.values()
+        ]
         return torch.cat(estimates, dim=1)[0, ..., :samples]
+
+    def _effective_passes(self, separator: Separator) -> int:
+        cfg = getattr(separator, "config", None)
+        if cfg is None or cfg.refinement_passes <= 0:
+            return self.passes
+        return min(self.passes, cfg.refinement_passes)

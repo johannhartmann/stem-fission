@@ -41,6 +41,12 @@ def main() -> None:
     parser.add_argument("--passes", type=int, help="override iterative refinement passes (e.g. 2 for ~1.9x faster v1-Large)")
     parser.add_argument("--fade", type=float, metavar="SECONDS", help="crossfade width for 8 s chunks (e.g. 2.0 sets hop=6 s)")
     parser.add_argument("--no-edge-pad", action="store_true", help="disable reflection edge padding (avoids padding-only chunks)")
+    parser.add_argument(
+        "--student-ckpt",
+        action="append",
+        metavar="STEM=PATH",
+        help="load a distilled/pyramid separator checkpoint for STEM (repeatable; infers strides and passes)",
+    )
     args = parser.parse_args()
     if len({song.stem for song in args.songs}) < len(args.songs):
         parser.error("songs must have distinct file names, ignoring extensions")
@@ -58,6 +64,16 @@ def main() -> None:
             if output.exists() and (source := inputs.get(_file_id(output))) is not None:
                 parser.error(f"{source} would be overwritten by {output}")
 
+    student_ckpts: dict[str, Path] = {}
+    for entry in args.student_ckpt or ():
+        if "=" not in entry:
+            parser.error(f"--student-ckpt expects STEM=PATH, got {entry!r}")
+        stem, raw_path = entry.split("=", 1)
+        ckpt_path = Path(raw_path)
+        if not ckpt_path.is_file():
+            parser.error(f"student checkpoint {ckpt_path} is not a file")
+        student_ckpts[stem] = ckpt_path
+
     separator = StemSeparator.from_pretrained(
         args.model,
         stems=args.stems,
@@ -69,6 +85,7 @@ def main() -> None:
         passes=args.passes,
         fade_seconds=args.fade,
         extend_edges=False if args.no_edge_pad else None,
+        student_ckpts=student_ckpts or None,
     )
     if args.device is None and separator.device.type == "cpu":
         print("Using cpu (no CUDA device found); pass --device to use another accelerator.", file=sys.stderr)
