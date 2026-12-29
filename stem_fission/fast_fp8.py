@@ -256,6 +256,39 @@ def _rmsnorm_row_bf16_kernel(
 
 
 @triton.jit
+def _rmsnorm_add_res_bf16_kernel(
+    x_ptr,
+    w_ptr,
+    res_ptr,
+    out_ptr,
+    FRAMES,
+    BANDS,
+    RES_L,
+    K: tl.constexpr,
+    stride_xm,
+    stride_rb,
+    stride_rl,
+    stride_om,
+    eps,
+    BLOCK_K: tl.constexpr,
+):
+    row = tl.program_id(0)
+    frame_idx = row // BANDS
+    b = frame_idx // FRAMES
+    l = frame_idx % FRAMES
+    cols = tl.arange(0, BLOCK_K)
+    mask = cols < K
+    x = tl.load(x_ptr + row * stride_xm + cols, mask=mask, other=0.0).to(tl.float32)
+    w = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+    var = tl.sum(x * x, axis=0) / K
+    y = x * tl.rsqrt(var + eps) * w
+    if l < RES_L:
+        r = tl.load(res_ptr + b * stride_rb + l * stride_rl + cols, mask=mask, other=0.0).to(tl.float32)
+        y = y + r
+    tl.store(out_ptr + row * stride_om + cols, y.to(tl.bfloat16), mask=mask)
+
+
+@triton.jit
 def _fp8_gemm_qkv_rope_kernel(
     a_ptr,
     b_ptr,
@@ -489,7 +522,7 @@ def _fp8_gemm_blockscale_bias_add_kernel(
         a = tl.load(a_ptrs, mask=mask_m[:, None], other=0.0)
         b = tl.load(b_ptrs, mask=mask_n[None, :], other=0.0)
         tile_acc = tl.dot(a, b)
-        sa = tl.load(sa_ptr + offs_m * stride_sam + kb * stride_sak, mask=mask_m, other=0.0)
+        sa = tl.load(sa_ptr + offs_m * stride_sam + (kb // (128 // BLOCK_K)) * stride_sak, mask=mask_m, other=0.0)
         acc += tile_acc * sa[:, None]
         a_ptrs += BLOCK_K * stride_ak
         b_ptrs += BLOCK_K * stride_bk
@@ -564,7 +597,7 @@ class FusedFP8TransformerBlock(nn.Module):
             self.rotary_cache[key] = (angles.cos().contiguous(), angles.sin().contiguous())
         return self.rotary_cache[key]
 
-    def forward(self, x: Tensor, _unused_rotary: Tensor) -> Tensor:
+    def forward(self, x: Tensor, _unused_rotary: Tensor, residual: Tensor | None = None, frames: int = 0) -> Tensor:
         b_all, length, dim = x.shape
         m = b_all * length
         heads = self.heads
@@ -647,13 +680,24 @@ class FusedFP8TransformerBlock(nn.Module):
         # 6. Fused FFN (overridden in hybrid NVFP4 subclass).
         x_ff = self._run_ffn(x_mid, m, dim, device, row_warps)
 
-        # 7. Final RMSNorm.
+        # 7. Final RMSNorm (optionally fused with adapter residual add).
         out = torch.empty((m, dim), device=device, dtype=torch.bfloat16)
-        _rmsnorm_row_bf16_kernel[(m,)](
-            x_ff, self.final_norm_w, out,
-            dim, x_ff.stride(0), out.stride(0), self.eps,
-            BLOCK_K=self.block_k, num_warps=row_warps,
-        )
+        if residual is not None:
+            if residual.stride(-1) != 1:
+                residual = residual.contiguous()
+            _rmsnorm_add_res_bf16_kernel[(m,)](
+                x_ff, self.final_norm_w, residual, out,
+                frames, length, residual.shape[1], dim,
+                x_ff.stride(0), residual.stride(0), residual.stride(1), out.stride(0),
+                self.eps,
+                BLOCK_K=self.block_k, num_warps=row_warps,
+            )
+        else:
+            _rmsnorm_row_bf16_kernel[(m,)](
+                x_ff, self.final_norm_w, out,
+                dim, x_ff.stride(0), out.stride(0), self.eps,
+                BLOCK_K=self.block_k, num_warps=row_warps,
+            )
         return out.view(b_all, length, dim)
 
     def _run_ffn(self, x_mid: Tensor, m: int, dim: int, device: torch.device, row_warps: int) -> Tensor:
@@ -749,7 +793,7 @@ class TritonSpectralAttention(nn.Module):
             h2,
             h_dim,
             BLOCK_H=triton.next_power_of_2(h_dim),
-            num_warps=1,
+            num_warps=4,
         )
         return y + self.feed_forward_out(h).view(batch, frames, q_len, -1)
 
@@ -1018,6 +1062,442 @@ class FusedHybridNVFP4TransformerBlock(FusedFP8TransformerBlock):
         return x_ff
 
 
+@triton.jit
+def _layernorm_row_fp8_kernel(
+    x_ptr,
+    w_ptr,
+    b_ptr,
+    out_ptr,
+    scale_ptr,
+    K: tl.constexpr,
+    stride_xm,
+    stride_om,
+    eps,
+    BLOCK_K: tl.constexpr,
+):
+    row = tl.program_id(0)
+    cols = tl.arange(0, BLOCK_K)
+    mask = cols < K
+    x = tl.load(x_ptr + row * stride_xm + cols, mask=mask, other=0.0).to(tl.float32)
+    mean = tl.sum(x, axis=0) / K
+    xc = tl.where(mask, x - mean, 0.0)
+    var = tl.sum(xc * xc, axis=0) / K
+    w = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+    b = tl.load(b_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+    y = xc * tl.rsqrt(var + eps) * w + b
+    amax = tl.max(tl.abs(y), axis=0)
+    scale = tl.maximum(amax * (1.0 / 448.0), 1e-12)
+    tl.store(out_ptr + row * stride_om + cols, (y / scale).to(tl.float8e4nv), mask=mask)
+    tl.store(scale_ptr + row, scale)
+
+
+@triton.jit
+def _fp8_gemm_qkv_bias_rope_kernel(
+    a_ptr,
+    b_ptr,
+    bias_ptr,
+    sa_ptr,
+    sb_ptr,
+    cos_ptr,
+    sin_ptr,
+    q_ptr,
+    k_ptr,
+    v_ptr,
+    M,
+    L,
+    K,
+    H: tl.constexpr,
+    HD: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+    stride_am,
+    stride_ak,
+    stride_bn,
+    stride_bk,
+    stride_ob,
+    stride_oh,
+    stride_ol,
+    BLOCK_M: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    GROUP_M: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    num_pid_m = tl.cdiv(M, BLOCK_M)
+    num_pid_n = 3 * H
+    num_pid_in_group = GROUP_M * num_pid_n
+    group_id = pid // num_pid_in_group
+    first_pid_m = group_id * GROUP_M
+    group_size_m = min(num_pid_m - first_pid_m, GROUP_M)
+    pid_m = first_pid_m + ((pid % num_pid_in_group) % group_size_m)
+    pid_n = (pid % num_pid_in_group) // group_size_m
+
+    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    offs_d = tl.arange(0, BLOCK_D)
+    offs_n = pid_n * HD + offs_d
+    offs_k = tl.arange(0, BLOCK_K)
+    mask_m = offs_m < M
+    mask_d = offs_d < HD
+
+    a_ptrs = a_ptr + offs_m[:, None] * stride_am + offs_k[None, :] * stride_ak
+    b_ptrs = b_ptr + offs_n[None, :] * stride_bn + offs_k[:, None] * stride_bk
+    acc = tl.zeros((BLOCK_M, BLOCK_D), dtype=tl.float32)
+    for _ in range(0, K, BLOCK_K):
+        a = tl.load(a_ptrs, mask=mask_m[:, None], other=0.0)
+        b = tl.load(b_ptrs, mask=mask_d[None, :], other=0.0)
+        acc = tl.dot(a, b, acc)
+        a_ptrs += BLOCK_K * stride_ak
+        b_ptrs += BLOCK_K * stride_bk
+
+    sa = tl.load(sa_ptr + offs_m, mask=mask_m, other=1.0)[:, None]
+    sb = tl.load(sb_ptr + offs_n, mask=mask_d, other=1.0)[None, :]
+    bias = tl.load(bias_ptr + offs_n, mask=mask_d, other=0.0)[None, :].to(tl.float32)
+    y = acc * sa * sb + bias
+
+    b_idx = offs_m // L
+    l_idx = offs_m % L
+    which = pid_n // H
+    h_idx = pid_n % H
+    base_out = b_idx[:, None] * stride_ob + h_idx * stride_oh + l_idx[:, None] * stride_ol
+
+    if which < 2:
+        half_bd: tl.constexpr = BLOCK_D // 2
+        half_hd: tl.constexpr = HD // 2
+        j = tl.arange(0, half_bd)
+        mask_j = j < half_hd
+        cos = tl.load(
+            cos_ptr + l_idx[:, None] * half_hd + j[None, :],
+            mask=mask_m[:, None] & mask_j[None, :],
+            other=1.0,
+        ).to(tl.float32)
+        sin = tl.load(
+            sin_ptr + l_idx[:, None] * half_hd + j[None, :],
+            mask=mask_m[:, None] & mask_j[None, :],
+            other=0.0,
+        ).to(tl.float32)
+        y0, y1 = tl.split(tl.reshape(y, (BLOCK_M, half_bd, 2)))
+        r0 = (y0 * cos - y1 * sin).to(tl.bfloat16)
+        r1 = (y0 * sin + y1 * cos).to(tl.bfloat16)
+        out_base = q_ptr if which == 0 else k_ptr
+        tl.store(out_base + base_out + (2 * j)[None, :], r0, mask=mask_m[:, None] & mask_j[None, :])
+        tl.store(out_base + base_out + (2 * j + 1)[None, :], r1, mask=mask_m[:, None] & mask_j[None, :])
+    else:
+        tl.store(v_ptr + base_out + offs_d[None, :], y.to(tl.bfloat16), mask=mask_m[:, None] & mask_d[None, :])
+
+
+@triton.jit
+def _bhld_to_row_fp8_kernel(
+    att_ptr,
+    out_ptr,
+    scale_ptr,
+    L,
+    H: tl.constexpr,
+    HD: tl.constexpr,
+    K: tl.constexpr,
+    stride_ab,
+    stride_ah,
+    stride_al,
+    stride_om,
+    BLOCK_K: tl.constexpr,
+):
+    row = tl.program_id(0)
+    b = row // L
+    l = row % L
+    cols = tl.arange(0, BLOCK_K)
+    mask = cols < K
+    h_idx = cols // HD
+    d_idx = cols % HD
+    y = tl.load(att_ptr + b * stride_ab + h_idx * stride_ah + l * stride_al + d_idx, mask=mask, other=0.0).to(tl.float32)
+    amax = tl.max(tl.abs(y), axis=0)
+    scale = tl.maximum(amax * (1.0 / 448.0), 1e-12)
+    tl.store(out_ptr + row * stride_om + cols, (y / scale).to(tl.float8e4nv), mask=mask)
+    tl.store(scale_ptr + row, scale)
+
+
+@triton.jit
+def _fp8_gemm_swiglu_blockscale_fp8_kernel(
+    a_ptr,
+    wg_ptr,
+    wv_ptr,
+    bg_ptr,
+    bv_ptr,
+    sa_ptr,
+    sbg_ptr,
+    sbv_ptr,
+    out_ptr,
+    os_ptr,
+    M,
+    N,
+    K,
+    stride_am,
+    stride_ak,
+    stride_wn,
+    stride_wk,
+    stride_om,
+    stride_on,
+    stride_osm,
+    stride_osn,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    GROUP_M: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    num_pid_m = tl.cdiv(M, BLOCK_M)
+    num_pid_n = tl.cdiv(N, BLOCK_N)
+    num_pid_in_group = GROUP_M * num_pid_n
+    group_id = pid // num_pid_in_group
+    first_pid_m = group_id * GROUP_M
+    group_size_m = min(num_pid_m - first_pid_m, GROUP_M)
+    pid_m = first_pid_m + ((pid % num_pid_in_group) % group_size_m)
+    pid_n = (pid % num_pid_in_group) // group_size_m
+
+    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    offs_k = tl.arange(0, BLOCK_K)
+    mask_m = offs_m < M
+    mask_n = offs_n < N
+
+    a_ptrs = a_ptr + offs_m[:, None] * stride_am + offs_k[None, :] * stride_ak
+    wg_ptrs = wg_ptr + offs_n[None, :] * stride_wn + offs_k[:, None] * stride_wk
+    wv_ptrs = wv_ptr + offs_n[None, :] * stride_wn + offs_k[:, None] * stride_wk
+
+    acc_g = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+    acc_v = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+    for _ in range(0, K, BLOCK_K):
+        a = tl.load(a_ptrs, mask=mask_m[:, None], other=0.0)
+        wg = tl.load(wg_ptrs, mask=mask_n[None, :], other=0.0)
+        wv = tl.load(wv_ptrs, mask=mask_n[None, :], other=0.0)
+        acc_g = tl.dot(a, wg, acc_g)
+        acc_v = tl.dot(a, wv, acc_v)
+        a_ptrs += BLOCK_K * stride_ak
+        wg_ptrs += BLOCK_K * stride_wk
+        wv_ptrs += BLOCK_K * stride_wk
+
+    sa = tl.load(sa_ptr + offs_m, mask=mask_m, other=1.0)[:, None]
+    sbg = tl.load(sbg_ptr + offs_n, mask=mask_n, other=1.0)[None, :]
+    sbv = tl.load(sbv_ptr + offs_n, mask=mask_n, other=1.0)[None, :]
+    bg = tl.load(bg_ptr + offs_n, mask=mask_n, other=0.0)[None, :].to(tl.float32)
+    bv = tl.load(bv_ptr + offs_n, mask=mask_n, other=0.0)[None, :].to(tl.float32)
+    g = acc_g * sa * sbg + bg
+    v = acc_v * sa * sbv + bv
+    y = g * tl.sigmoid(g) * v
+
+    amax = tl.max(tl.abs(y), axis=1)
+    os = tl.maximum(amax * (1.0 / 448.0), 1e-12)
+    tl.store(
+        out_ptr + offs_m[:, None] * stride_om + offs_n[None, :] * stride_on,
+        (y / os[:, None]).to(tl.float8e4nv),
+        mask=mask_m[:, None] & mask_n[None, :],
+    )
+    tl.store(os_ptr + offs_m * stride_osm + pid_n * stride_osn, os, mask=mask_m)
+
+
+@triton.jit
+def _fp8_gemm_bias_add_kernel(
+    a_ptr,
+    b_ptr,
+    sa_ptr,
+    sb_ptr,
+    bias_ptr,
+    res_ptr,
+    out_ptr,
+    M,
+    N,
+    K,
+    stride_am,
+    stride_ak,
+    stride_bn,
+    stride_bk,
+    stride_sam,
+    stride_sak,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    GROUP_M: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    num_pid_m = tl.cdiv(M, BLOCK_M)
+    num_pid_n = tl.cdiv(N, BLOCK_N)
+    num_pid_in_group = GROUP_M * num_pid_n
+    group_id = pid // num_pid_in_group
+    first_pid_m = group_id * GROUP_M
+    group_size_m = min(num_pid_m - first_pid_m, GROUP_M)
+    pid_m = first_pid_m + ((pid % num_pid_in_group) % group_size_m)
+    pid_n = (pid % num_pid_in_group) // group_size_m
+
+    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    offs_k = tl.arange(0, BLOCK_K)
+    mask_m = offs_m < M
+    mask_n = offs_n < N
+
+    a_ptrs = a_ptr + offs_m[:, None] * stride_am + offs_k[None, :] * stride_ak
+    b_ptrs = b_ptr + offs_n[None, :] * stride_bn + offs_k[:, None] * stride_bk
+    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+    for kb in range(K // BLOCK_K):
+        a = tl.load(a_ptrs, mask=mask_m[:, None], other=0.0)
+        b = tl.load(b_ptrs, mask=mask_n[None, :], other=0.0)
+        tile_acc = tl.dot(a, b)
+        sa = tl.load(sa_ptr + offs_m * stride_sam + (kb // (128 // BLOCK_K)) * stride_sak, mask=mask_m, other=0.0)
+        acc += tile_acc * sa[:, None]
+        a_ptrs += BLOCK_K * stride_ak
+        b_ptrs += BLOCK_K * stride_bk
+
+    sb = tl.load(sb_ptr + offs_n, mask=mask_n, other=1.0)[None, :]
+    bias = tl.load(bias_ptr + offs_n, mask=mask_n, other=0.0)[None, :].to(tl.float32)
+    res = tl.load(
+        res_ptr + offs_m[:, None] * N + offs_n[None, :],
+        mask=mask_m[:, None] & mask_n[None, :],
+        other=0.0,
+    ).to(tl.float32)
+    tl.store(
+        out_ptr + offs_m[:, None] * N + offs_n[None, :],
+        (acc * sb + bias + res).to(tl.bfloat16),
+        mask=mask_m[:, None] & mask_n[None, :],
+    )
+
+
+class FusedFP8EncoderBlock(nn.Module):
+    """FP8-quantized, kernel-fused replacement for :class:`stem_fission.encoder.EncoderBlock`.
+
+    Handles both power-of-2 (``v1-Small``, ``head_dim=64``) and non-power-of-2
+    (``v1-Large``, ``head_dim=80``) head dimensions with zero extra intermediate buffers.
+    """
+
+    def __init__(self, block: nn.Module) -> None:
+        super().__init__()
+        self.heads = block.heads
+        self.dim = block.attention_norm.weight.shape[0]
+        self.hd = self.dim // self.heads
+        self.block_d = triton.next_power_of_2(self.hd)
+        self.block_k = triton.next_power_of_2(self.dim)
+        self.eps = block.attention_norm.eps
+        self._cs_cache: dict[tuple[int, torch.device], tuple[Tensor, Tensor]] = {}
+
+        self.register_buffer("an_w", block.attention_norm.weight.detach().to(torch.bfloat16).contiguous())
+        self.register_buffer("an_b", block.attention_norm.bias.detach().to(torch.bfloat16).contiguous())
+        qkv_w, qkv_sb = _quantize_weight(block.qkv.weight)
+        self.register_buffer("qkv_w", qkv_w)
+        self.register_buffer("qkv_sb", qkv_sb)
+        self.register_buffer("qkv_b", block.qkv.bias.detach().to(torch.bfloat16).contiguous())
+        out_w, out_sb = _quantize_weight(block.attention_out.weight)
+        self.register_buffer("out_w", out_w)
+        self.register_buffer("out_sb", out_sb)
+        self.register_buffer("out_b", block.attention_out.bias.detach().to(torch.bfloat16).contiguous())
+
+        self.register_buffer("fn_w", block.feed_forward_norm.weight.detach().to(torch.bfloat16).contiguous())
+        self.register_buffer("fn_b", block.feed_forward_norm.bias.detach().to(torch.bfloat16).contiguous())
+        wg_src, wv_src = block.feed_forward_in.weight.detach().chunk(2, dim=0)
+        bg_src, bv_src = block.feed_forward_in.bias.detach().chunk(2, dim=0)
+        self.ff_dim = wg_src.shape[0]
+        wg, wg_sb = _quantize_weight(wg_src)
+        wv, wv_sb = _quantize_weight(wv_src)
+        self.register_buffer("wg", wg)
+        self.register_buffer("wg_sb", wg_sb)
+        self.register_buffer("wv", wv)
+        self.register_buffer("wv_sb", wv_sb)
+        self.register_buffer("bg", bg_src.to(torch.bfloat16).contiguous())
+        self.register_buffer("bv", bv_src.to(torch.bfloat16).contiguous())
+        fc2_w, fc2_sb = _quantize_weight(block.feed_forward_out.weight)
+        self.register_buffer("fc2_w", fc2_w)
+        self.register_buffer("fc2_sb", fc2_sb)
+        self.register_buffer("fc2_b", block.feed_forward_out.bias.detach().to(torch.bfloat16).contiguous())
+
+    def forward(self, x: Tensor, rotary: Tensor) -> Tensor:
+        key = (rotary.shape[0], rotary.device)
+        if key not in self._cs_cache:
+            cos, sin = rotary.unbind(-1)
+            self._cs_cache[key] = (cos.contiguous(), sin.contiguous())
+        cos, sin = self._cs_cache[key]
+
+        b_dim, length, dim = x.shape
+        m = b_dim * length
+        device = x.device
+        heads, hd = self.heads, self.hd
+
+        a_q = torch.empty((m, dim), device=device, dtype=torch.float8_e4m3fn)
+        sa = torch.empty((m,), device=device, dtype=torch.float32)
+        _layernorm_row_fp8_kernel[(m,)](
+            x.view(m, dim), self.an_w, self.an_b, a_q, sa,
+            dim, dim, dim, self.eps, BLOCK_K=self.block_k, num_warps=4,
+        )
+
+        q = torch.empty((b_dim, heads, length, hd), device=device, dtype=torch.bfloat16)
+        k = torch.empty((b_dim, heads, length, hd), device=device, dtype=torch.bfloat16)
+        v = torch.empty((b_dim, heads, length, hd), device=device, dtype=torch.bfloat16)
+        _fp8_gemm_qkv_bias_rope_kernel[(triton.cdiv(m, 128) * 3 * heads,)](
+            a_q, self.qkv_w, self.qkv_b, sa, self.qkv_sb, cos, sin, q, k, v,
+            m, length, dim, heads, hd, self.block_d,
+            dim, 1, self.qkv_w.stride(0), self.qkv_w.stride(1),
+            q.stride(0), q.stride(1), q.stride(2),
+            BLOCK_M=128, BLOCK_K=128, GROUP_M=8, num_stages=3, num_warps=8,
+        )
+
+        with sdpa_kernel(SDPBackend.FLASH_ATTENTION):
+            att = F.scaled_dot_product_attention(q, k, v)
+
+        ag_q = torch.empty((m, dim), device=device, dtype=torch.float8_e4m3fn)
+        ag_s = torch.empty((m,), device=device, dtype=torch.float32)
+        _bhld_to_row_fp8_kernel[(m,)](
+            att, ag_q, ag_s, length, heads, hd, dim,
+            att.stride(0), att.stride(1), att.stride(2), dim,
+            BLOCK_K=self.block_k, num_warps=4,
+        )
+
+        x_mid = torch.empty((m, dim), device=device, dtype=torch.bfloat16)
+        _fp8_gemm_bias_add_kernel[(triton.cdiv(m, 128) * triton.cdiv(dim, 256),)](
+            ag_q, self.out_w, ag_s, self.out_sb, self.out_b, x.view(m, dim), x_mid,
+            m, dim, dim, dim, 1, self.out_w.stride(0), self.out_w.stride(1),
+            1, 0,
+            BLOCK_M=128, BLOCK_N=256, BLOCK_K=64, GROUP_M=8, num_stages=3, num_warps=8,
+        )
+
+        aq = torch.empty((m, dim), device=device, dtype=torch.float8_e4m3fn)
+        as_ = torch.empty((m,), device=device, dtype=torch.float32)
+        _layernorm_row_fp8_kernel[(m,)](
+            x_mid, self.fn_w, self.fn_b, aq, as_,
+            dim, dim, dim, self.eps, BLOCK_K=self.block_k, num_warps=4,
+        )
+        n1 = self.ff_dim
+        hq = torch.empty((m, n1), device=device, dtype=torch.float8_e4m3fn)
+        hs = torch.empty((m, n1 // 128), device=device, dtype=torch.float32)
+        _fp8_gemm_swiglu_blockscale_fp8_kernel[(triton.cdiv(m, 128) * triton.cdiv(n1, 128),)](
+            aq, self.wg, self.wv, self.bg, self.bv, as_, self.wg_sb, self.wv_sb,
+            hq, hs, m, n1, dim,
+            dim, 1, self.wg.stride(0), self.wg.stride(1),
+            n1, 1, hs.stride(0), hs.stride(1),
+            BLOCK_M=128, BLOCK_N=128, BLOCK_K=64, GROUP_M=8, num_stages=3, num_warps=8,
+        )
+        x_out = torch.empty((m, dim), device=device, dtype=torch.bfloat16)
+        _fp8_gemm_bias_add_kernel[(triton.cdiv(m, 128) * triton.cdiv(dim, 256),)](
+            hq, self.fc2_w, hs, self.fc2_sb, self.fc2_b, x_mid, x_out,
+            m, dim, n1, n1, 1, self.fc2_w.stride(0), self.fc2_w.stride(1),
+            hs.stride(0), hs.stride(1),
+            BLOCK_M=128, BLOCK_N=256, BLOCK_K=64, GROUP_M=8, num_stages=3, num_warps=8,
+        )
+        return x_out.view(b_dim, length, dim)
+
+
+def convert_encoder_to_fp8(encoder: nn.Module) -> nn.Module:
+    """Replaces encoder blocks 1..depth-1 with fused Triton FP8 blocks.
+
+    Block 0 stays in ``bfloat16`` because its input activations contain outliers that
+    drop cumulative feature SNR from ~21-24 dB down to ~13 dB if quantized.
+    """
+    for i in range(1, len(encoder.blocks)):
+        encoder.blocks[i] = FusedFP8EncoderBlock(encoder.blocks[i])
+    return encoder
+
+
+def _convert_spectral_convs_channels_last(separator: sep_mod.Separator) -> None:
+    for conv in (
+        separator.encoder.conv_in,
+        separator.encoder.conv_out,
+        separator.decoder.conv_in,
+        separator.decoder.conv_out,
+    ):
+        conv.to(memory_format=torch.channels_last)
+
+
 def convert_separator_to_fp8(separator: sep_mod.Separator) -> sep_mod.Separator:
     """Replaces axial transformer blocks and spectral attention of ``separator`` with fused Triton kernels."""
     rotary_cache: dict[tuple[int, torch.device], tuple[Tensor, Tensor]] = {}
@@ -1026,6 +1506,7 @@ def convert_separator_to_fp8(separator: sep_mod.Separator) -> sep_mod.Separator:
         layer.band = FusedFP8TransformerBlock(layer.band, rotary_cache)
     separator.encoder.attention = TritonSpectralAttention(separator.encoder.attention)
     separator.decoder.attention = TritonSpectralAttention(separator.decoder.attention)
+    _convert_spectral_convs_channels_last(separator)
     return separator
 
 
@@ -1037,4 +1518,5 @@ def convert_separator_to_nvfp4(separator: sep_mod.Separator) -> sep_mod.Separato
         layer.band = FusedHybridNVFP4TransformerBlock(layer.band, rotary_cache)
     separator.encoder.attention = TritonSpectralAttention(separator.encoder.attention)
     separator.decoder.attention = TritonSpectralAttention(separator.decoder.attention)
+    _convert_spectral_convs_channels_last(separator)
     return separator

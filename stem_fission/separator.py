@@ -134,13 +134,23 @@ class AxialLayer(nn.Module):
         self.time = TransformerBlock(config, conv_kernel=config.conv_kernel)
         self.band = TransformerBlock(config, bias_length=config.bands if config.band_bias else 0)
 
-    def forward(self, x: Tensor, time_rotary: Tensor, band_rotary: Tensor) -> Tensor:
+    def forward(
+        self,
+        x: Tensor,
+        time_rotary: Tensor,
+        band_rotary: Tensor,
+        residual: Tensor | None = None,
+    ) -> Tensor:
         """Updates the tokens ``x`` [batch, frames, bands, dim]."""
         batch, frames, bands, _ = x.shape
         x = self.time(x.transpose(1, 2).flatten(0, 1), time_rotary)
         x = x.unflatten(0, (batch, bands)).transpose(1, 2)
+        if residual is not None and hasattr(self.band, "_run_ffn"):
+            x = self.band(x.flatten(0, 1), band_rotary, residual=residual, frames=frames)
+            return x.unflatten(0, (batch, frames))
         x = self.band(x.flatten(0, 1), band_rotary)
-        return x.unflatten(0, (batch, frames))
+        x = x.unflatten(0, (batch, frames))
+        return x if residual is None else _add_residual(x, residual)
 
 
 class Downsample(nn.Module):
@@ -329,8 +339,7 @@ class Separator(nn.Module):
                 skip = skips.pop()
                 x = self.upsample[len(skips)](x, skip)
             stride = next_stride
-            x = layer(x, _rotary(x.shape[1], x.device), band_rotary)
-            x = _add_residual(x, residual)
+            x = layer(x, _rotary(x.shape[1], x.device), band_rotary, residual)
         return self.decoder(x)
 
 

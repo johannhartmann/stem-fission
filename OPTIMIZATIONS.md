@@ -17,13 +17,14 @@ stem-fission song.wav --model v1-Large --precision fp8 --weights-dir /data/stem-
 # Fast chunking (8 s chunks, 2 s crossfade, no padding-only chunks): 4.2x faster than highest, +0.05 dB cSDR!
 stem-fission song.wav --model v1-Large --precision fp8 --fade 2.0 --no-edge-pad --weights-dir /data/stem-fission
 
-# Fast vocals-only (2 passes loses only ~0.06 dB on vocals)
+# Fast vocals-only: 2 passes (-0.09 dB) or 1 pass (8.8x RT, -0.47 dB vs. bf16 3-pass)
 stem-fission song.wav --model v1-Large --stems vocals --precision fp8 --passes 2 --fade 2.0 --no-edge-pad --weights-dir /data/stem-fission
+stem-fission song.wav --model v1-Large --stems vocals --precision fp8 --passes 1 --fade 2.0 --no-edge-pad --weights-dir /data/stem-fission
 
-# Hybrid FP8 attention + native Blackwell NVFP4 FFN (fastest on dereverb & v1-Small highest)
-stem-fission vocals.wav --model dereverb-v1-Large --precision nvfp4 --weights-dir /data/stem-fission
+# Hybrid FP8 attention + native Blackwell NVFP4 FFN (fastest on dereverb: 9.0x RT, 54.9 dB SNR)
+stem-fission vocals.wav --model dereverb-v1-Large --precision nvfp4 --fade 2.0 --no-edge-pad --weights-dir /data/stem-fission
 
-# Small model (~16.6x realtime with --fade 2.0 --no-edge-pad on N1X)
+# Small model (~26.8x realtime on N1X with FP8 encoder + separator, -0.02 dB vs. bf16)
 stem-fission song.wav --model v1-Small --precision fp8 --fade 2.0 --no-edge-pad --weights-dir /data/stem-fission
 
 # Lossless bf16 with torch.compile
@@ -57,6 +58,32 @@ separator = StemSeparator.from_pretrained(
 Cold-start weight loading (`--weights-dir`): `mmap=True` without redundant SHA-256 verification reduces load time from **18.25 s → 0.45–0.50 s** (`v1-Large`, cached) and **9.23 s → 3.25 s** (cold) / **0.22 s** (cached, `v1-Small`).
 
 Unit tests: **26/26 passing** (~7.3 s, down from 17.1 s before caching/real RoPE).
+
+### End-to-End `MUSDB18-HQ` Verification (with FP8 `AudioEncoder`, Fused `RMSNorm+Res`, `channels_last` Spectral Convs)
+
+Evaluated on uncompressed 44.1 kHz studio stems from `MUSDB18-HQ/test` using `--fade 2.0 --no-edge-pad` (after 1 warm-up chunk for Triton JIT):
+
+**Full song — `AM Contra - Heart Peripheral` (210.1 s, `v1-Large`, `vocals`):**
+
+| Mode | Wall time | RTF | Speedup vs. `bf16` 3-pass | `med-cSDR` | `whole-SDR` |
+|---|---:|---:|---:|---:|---:|
+| `bf16` 3-pass | 164.76 s | 1.28× RT | 1.00× | 16.08 dB | 16.88 dB |
+| **`fp8` 3-pass** | **64.13 s** | **3.28× RT** | **2.57×** | **16.05 dB (−0.03)** | **16.84 dB (−0.04)** |
+| **`fp8` 2-pass** | **46.14 s** | **4.55× RT** | **3.57×** | **15.99 dB (−0.09)** | **16.76 dB (−0.12)** |
+| **`fp8` 1-pass** | **23.79 s** | **8.83× RT** | **6.93×** | **15.61 dB (−0.47)** | **16.39 dB (−0.49)** |
+
+**Multi-song 4-stem & dereverb evaluation (`--fade 2.0 --no-edge-pad`):**
+
+| Workload | `bf16` | `fp8` | `nvfp4` | Quality vs. `bf16` |
+|---|---|---|---|---|
+| `v1-Large` 4-stem, 3-pass (5 × 30 s = 150 s) | 373.90 s (0.40× RT), **15.79 dB** | **145.52 s (1.03× RT, 2.57×)**, **15.72 dB** | — | **−0.07 dB** (`vocals` 16.20, `drums` 17.39, `bass` 18.86, `other` 10.44) |
+| `v1-Small` 4-stem (10 × 30 s = 300 s) | 19.66 s (15.26× RT), **12.69 dB** | **11.20 s (26.78× RT, 1.76×)**, **12.67 dB** | — | **−0.02 dB** (`vocals` 14.18, `drums` 12.93, `bass` 14.21, `other` 9.34) |
+| `dereverb-v1-Large` (24 s excerpt) | 6.58 s (3.65× RT) | 3.11 s (7.71× RT, 2.12×) | **2.66 s (9.02× RT, 2.47×)** | `fp8` **51.07 dB**, `nvfp4` **54.92 dB** SNR |
+
+Microbenchmarks (8 s chunk, `enc_batch=4`):
+- `v1-Large` `AudioEncoder`: `336.9 ms` (`bf16`) → **`190.5 ms` (`fp8`, 1.77×)**; feature SNR `21.38 dB` (`cos=0.9964`).
+- `v1-Small` `AudioEncoder`: `178.5 ms` (`bf16`) → **`94.0 ms` (`fp8`, 1.90×)**; feature SNR `24.03 dB` (`cos=0.9980`).
+- `v1-Large` `Separator` 1-pass `fp8`: **`579.0 ms`** (down from ~602–624 ms); `v1-Small` `Separator` 1-pass `fp8`: **`182.0 ms`** (down from 193.6 ms).
 
 ### Real-Music Evaluation (`MUSDB18-7s` preview, studio stems)
 
@@ -118,7 +145,13 @@ What did **not** help (measured and rejected):
 - **Backend-tuned axial SDPA:** Uses `FLASH_ATTENTION` for long time sequences (`L > 256`: **5.90 ms** vs. 6.34 ms default) and `CUDNN_ATTENTION` for band sequences (`L <= 256`: **3.53 ms** vs. 3.77 ms default, and 4D-bias `dereverb` band attention: **3.79 ms** vs. 6.93 ms).
 - **`TritonSpectralAttention`:**
   - Uses `_flash_attn_bias_fwd_kernel` (`stride_qb=0`, no query broadcast copy) for the learned-bias cross-attention (**1.97×–2.22× faster** attention kernel; whole module: `SpectralEnc` **43.64 → 29.87 ms**, `SpectralDec` **60.52 → 52.74 ms**).
-  - Uses a **lossless `bf16` fused SwiGLU kernel** (`_swiglu_bf16_kernel`) for the spectral FFN rather than FP8.
+  - Uses a **lossless `bf16` fused SwiGLU kernel** (`_swiglu_bf16_kernel`, `num_warps=4`) for the spectral FFN rather than FP8.
+- **`_rmsnorm_add_res_bf16_kernel`:** Fuses the separator's final `RMSNorm` with the adapter residual addition inside `AxialLayer.forward` (handling non-contiguous transposed `Adapter` outputs), eliminating 16 full-tensor DRAM round-trips per pass (**3.52 → 1.75 ms/call**, **2.02×**, `SNR=52.57 dB`).
+- **`channels_last` spectral convolutions:** Converts `SpectralEncoder`/`SpectralDecoder` `Conv2d` weights to `channels_last` (NHWC) inside `convert_separator_to_fp8`/`nvfp4` (**1.30–2.18×** faster per conv, **33.7 → 22.7 ms/pass**, lossless).
+- **Fused Triton FP8 `AudioEncoder` (`FusedFP8EncoderBlock`, `convert_encoder_to_fp8`):**
+  - Fuses `LayerNorm`→FP8, `qkv`+bias+2D-RoPE+split (supports both `head_dim=64` on `v1-Small` and non-power-of-2 `head_dim=80` on `v1-Large`), `FLASH_ATTENTION`, `out`+bias+residual (`BM=128, BN=256, BK=64`), and `fc1`+SwiGLU+blockscale-FP8 (single shared K-loop reading activations once).
+  - **Block 0 stays in `bfloat16`** because its outlier input activations drop cumulative feature SNR from `21.2–24.0 dB` down to `13.2 dB` when quantized.
+  - Enabled automatically for `--precision fp8` and `--precision nvfp4` (`nvfp4` encoder FFN only saved ~10 ms for −5.5 to −8.3 dB feature SNR, so FP8 is used for both).
 
 ### Hybrid FP8-attention + NVFP4-FFN (`--precision nvfp4`, `stem_fission/fast_fp8.py`)
 - Keeps `QKV`/attention/`out_proj` and `SpectralAttention` unchanged (FP8 / `bf16`) to preserve drum transients, and runs the 4×-wide FFN in native Blackwell **NVFP4** (`1×16` `float8_e4m3fn` block scales + packed `E2M1` via `triton.language.dot_scaled("e2m1", ...)` and single-instruction PTX packing `cvt.rn.satfinite.e2m1x2.f32`).

@@ -128,13 +128,15 @@ class StemSeparator:
             if spec.residual in stems or not set(names).isdisjoint(stems)
         }
         if precision == "fp8":
-            from stem_fission.fast_fp8 import convert_separator_to_fp8
+            from stem_fission.fast_fp8 import convert_encoder_to_fp8, convert_separator_to_fp8
 
+            convert_encoder_to_fp8(encoder)
             for separator in separators.values():
                 convert_separator_to_fp8(separator)
         elif precision == "nvfp4":
-            from stem_fission.fast_fp8 import convert_separator_to_nvfp4
+            from stem_fission.fast_fp8 import convert_encoder_to_fp8, convert_separator_to_nvfp4
 
+            convert_encoder_to_fp8(encoder)
             for separator in separators.values():
                 convert_separator_to_nvfp4(separator)
         if compile:
