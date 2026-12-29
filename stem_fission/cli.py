@@ -32,7 +32,11 @@ def main() -> None:
     parser.add_argument("--output-dir", type=Path, default=Path("separated"), help="default: %(default)s")
     parser.add_argument("--weights-dir", type=Path, help="where weights are read from and downloaded to")
     parser.add_argument("--device", help="PyTorch device (default: cuda if available, otherwise cpu)")
-    parser.add_argument("--precision", choices=("bf16", "fp8"), help="inference precision on CUDA (fp8 uses fused Triton kernels)")
+    parser.add_argument(
+        "--precision",
+        choices=("bf16", "fp8", "nvfp4"),
+        help="inference precision on CUDA (fp8: Triton FP8; nvfp4: hybrid FP8 attn + NVFP4 FFN)",
+    )
     parser.add_argument("--compile", action="store_true", help="compile separator forward pass with torch.compile")
     args = parser.parse_args()
     if len({song.stem for song in args.songs}) < len(args.songs):

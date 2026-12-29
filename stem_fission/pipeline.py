@@ -91,14 +91,14 @@ class StemSeparator:
         if unknown := set(stems) - set(spec.stems):
             raise ValueError(f"{model} separates {', '.join(spec.stems)}, not {', '.join(sorted(unknown))}")
         device = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
-        if precision == "fp8":
+        if precision in ("fp8", "nvfp4"):
             if device.type != "cuda":
-                raise ValueError("precision='fp8' requires a CUDA device")
+                raise ValueError(f"precision={precision!r} requires a CUDA device")
             dtype = dtype or torch.bfloat16
         elif precision == "bf16":
             dtype = dtype or torch.bfloat16
         elif precision is not None:
-            raise ValueError(f"unsupported precision {precision!r}, expected 'bf16' or 'fp8'")
+            raise ValueError(f"unsupported precision {precision!r}, expected 'bf16', 'fp8' or 'nvfp4'")
         else:
             dtype = dtype or (torch.bfloat16 if device.type == "cuda" else torch.float32)
 
@@ -114,6 +114,11 @@ class StemSeparator:
 
             for separator in separators.values():
                 convert_separator_to_fp8(separator)
+        elif precision == "nvfp4":
+            from stem_fission.fast_fp8 import convert_separator_to_nvfp4
+
+            for separator in separators.values():
+                convert_separator_to_nvfp4(separator)
         if compile:
             for separator in separators.values():
                 separator._transform = torch.compile(separator._transform, mode="default")

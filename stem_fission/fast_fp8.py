@@ -644,7 +644,21 @@ class FusedFP8TransformerBlock(nn.Module):
         if self.conv is not None:
             x_mid = x_mid + self.conv(x_mid.view(b_all, length, dim)).reshape(m, dim)
 
-        # 6. Fused FFN: RMSNorm->FP8 + fc1+bias+GELU->block-FP8 + fc2_block+bias+residual->bf16.
+        # 6. Fused FFN (overridden in hybrid NVFP4 subclass).
+        x_ff = self._run_ffn(x_mid, m, dim, device, row_warps)
+
+        # 7. Final RMSNorm.
+        out = torch.empty((m, dim), device=device, dtype=torch.bfloat16)
+        _rmsnorm_row_bf16_kernel[(m,)](
+            x_ff, self.final_norm_w, out,
+            dim, x_ff.stride(0), out.stride(0), self.eps,
+            BLOCK_K=self.block_k, num_warps=row_warps,
+        )
+        return out.view(b_all, length, dim)
+
+    def _run_ffn(self, x_mid: Tensor, m: int, dim: int, device: torch.device, row_warps: int) -> Tensor:
+        a_q = torch.empty((m, dim), device=device, dtype=torch.float8_e4m3fn)
+        sa = torch.empty((m,), device=device, dtype=torch.float32)
         _rmsnorm_row_fp8_kernel[(m,)](
             x_mid, self.ff_norm_w, a_q, sa,
             dim, x_mid.stride(0), a_q.stride(0), self.eps,
@@ -665,7 +679,7 @@ class FusedFP8TransformerBlock(nn.Module):
         x_ff = torch.empty((m, dim), device=device, dtype=torch.bfloat16)
         _fp8_gemm_blockscale_bias_add_kernel[(triton.cdiv(m, 128) * triton.cdiv(dim, 64),)](
             h_q, self.fc2_w, hs, self.fc2_sb, self.fc2_b, x_mid, x_ff,
-            True, m, length, dim, n1,
+            True, m, 1, dim, n1,
             h_q.stride(0), h_q.stride(1),
             self.fc2_w.stride(0), self.fc2_w.stride(1),
             hs.stride(0), hs.stride(1),
@@ -674,15 +688,7 @@ class FusedFP8TransformerBlock(nn.Module):
             False,
             BLOCK_M=128, BLOCK_N=64, BLOCK_K=128, GROUP_M=8, num_stages=4, num_warps=4,
         )
-
-        # 7. Final RMSNorm.
-        out = torch.empty((m, dim), device=device, dtype=torch.bfloat16)
-        _rmsnorm_row_bf16_kernel[(m,)](
-            x_ff, self.final_norm_w, out,
-            dim, x_ff.stride(0), out.stride(0), self.eps,
-            BLOCK_K=self.block_k, num_warps=row_warps,
-        )
-        return out.view(b_all, length, dim)
+        return x_ff
 
 
 @triton.jit
@@ -748,12 +754,287 @@ class TritonSpectralAttention(nn.Module):
         return y + self.feed_forward_out(h).view(batch, frames, q_len, -1)
 
 
+@triton.jit
+def _pack_e2m1x2(lo, hi):
+    # Single Blackwell PTX instruction: packs two f32 values into one byte (e2m1x2: low=lo, high=hi).
+    return tl.inline_asm_elementwise(
+        asm="""
+        {
+            .reg .b8 tmp;
+            cvt.rn.satfinite.e2m1x2.f32 tmp, $2, $1;
+            mov.b32 $0, {tmp, 0, 0, 0};
+        }
+        """,
+        constraints="=r,f,f",
+        args=[lo, hi],
+        dtype=tl.uint8,
+        is_pure=True,
+        pack=1,
+    )
+
+
+@triton.jit
+def _nvfp4_quant_weight_kernel(w_ptr, out_ptr, sc_ptr, K: tl.constexpr, BLOCK_K: tl.constexpr):
+    row = tl.program_id(0)
+    cols = tl.arange(0, BLOCK_K)
+    mask = cols < K
+    w = tl.load(w_ptr + row * K + cols, mask=mask, other=0.0).to(tl.float32)
+    w16 = tl.reshape(w, (BLOCK_K // 16, 16))
+    amax = tl.max(tl.abs(w16), axis=1)
+    sc = tl.maximum(amax * (1.0 / 6.0), 1e-12).to(tl.float8e4nv)
+    inv_sc = 1.0 / tl.maximum(sc.to(tl.float32), 1e-12)
+    wn = w16 * inv_sc[:, None]
+    lo, hi = tl.split(tl.reshape(wn, (BLOCK_K // 2, 2)))
+    packed = _pack_e2m1x2(lo, hi)
+    tl.store(
+        out_ptr + row * (K // 2) + tl.arange(0, BLOCK_K // 2),
+        packed,
+        mask=tl.arange(0, BLOCK_K // 2) < (K // 2),
+    )
+    tl.store(
+        sc_ptr + row * (K // 16) + tl.arange(0, BLOCK_K // 16),
+        sc,
+        mask=tl.arange(0, BLOCK_K // 16) < (K // 16),
+    )
+
+
+def _quantize_weight_nvfp4(weight: Tensor) -> tuple[Tensor, Tensor]:
+    n_dim, k_dim = weight.shape
+    w = weight.detach().contiguous()
+    out = torch.empty((n_dim, k_dim // 2), device=w.device, dtype=torch.uint8)
+    sc = torch.empty((n_dim, k_dim // 16), device=w.device, dtype=torch.float8_e4m3fn)
+    _nvfp4_quant_weight_kernel[(n_dim,)](w, out, sc, k_dim, BLOCK_K=triton.next_power_of_2(k_dim), num_warps=4)
+    return out, sc
+
+
+@triton.jit
+def _rmsnorm_nvfp4_kernel(
+    x_ptr,
+    w_ptr,
+    out_ptr,
+    scale_ptr,
+    K: tl.constexpr,
+    stride_xm,
+    stride_op,
+    stride_os,
+    eps,
+    BLOCK_K: tl.constexpr,
+):
+    row = tl.program_id(0)
+    cols = tl.arange(0, BLOCK_K)
+    mask = cols < K
+    x = tl.load(x_ptr + row * stride_xm + cols, mask=mask, other=0.0).to(tl.float32)
+    w = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+    var = tl.sum(x * x, axis=0) / K
+    y = x * tl.rsqrt(var + eps) * w
+
+    y16 = tl.reshape(y, (BLOCK_K // 16, 16))
+    amax = tl.max(tl.abs(y16), axis=1)
+    sc_e4m3 = tl.maximum(amax * (1.0 / 6.0), 1e-12).to(tl.float8e4nv)
+    inv_sc = 1.0 / tl.maximum(sc_e4m3.to(tl.float32), 1e-12)
+    yn = y16 * inv_sc[:, None]
+
+    lo, hi = tl.split(tl.reshape(yn, (BLOCK_K // 2, 2)))
+    packed = _pack_e2m1x2(lo, hi)
+
+    tl.store(
+        out_ptr + row * stride_op + tl.arange(0, BLOCK_K // 2),
+        packed,
+        mask=tl.arange(0, BLOCK_K // 2) < (K // 2),
+    )
+    tl.store(
+        scale_ptr + row * stride_os + tl.arange(0, BLOCK_K // 16),
+        sc_e4m3,
+        mask=tl.arange(0, BLOCK_K // 16) < (K // 16),
+    )
+
+
+@triton.jit
+def _nvfp4_fc1_gelu_kernel(
+    a_ptr,
+    b_ptr,
+    sa_ptr,
+    sb_ptr,
+    bias_ptr,
+    out_ptr,
+    os_ptr,
+    M,
+    N,
+    K_PACK,
+    K_SC,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_KP: tl.constexpr,
+    BLOCK_KS: tl.constexpr,
+    GROUP_M: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    num_pid_m = tl.cdiv(M, BLOCK_M)
+    num_pid_n = tl.cdiv(N, BLOCK_N)
+    num_pid_in_group = GROUP_M * num_pid_n
+    group_id = pid // num_pid_in_group
+    first_pid_m = group_id * GROUP_M
+    group_size_m = min(num_pid_m - first_pid_m, GROUP_M)
+    pid_m = first_pid_m + ((pid % num_pid_in_group) % group_size_m)
+    pid_n = (pid % num_pid_in_group) // group_size_m
+
+    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    offs_kp = tl.arange(0, BLOCK_KP)
+    offs_ks = tl.arange(0, BLOCK_KS)
+    mask_m = offs_m < M
+    mask_n = offs_n < N
+
+    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+    for kb in range(0, K_PACK, BLOCK_KP):
+        ksb = (kb // BLOCK_KP) * BLOCK_KS
+        a = tl.load(a_ptr + offs_m[:, None] * K_PACK + (kb + offs_kp)[None, :], mask=mask_m[:, None], other=0)
+        b = tl.load(b_ptr + offs_n[None, :] * K_PACK + (kb + offs_kp)[:, None], mask=mask_n[None, :], other=0)
+        sa = tl.load(sa_ptr + offs_m[:, None] * K_SC + (ksb + offs_ks)[None, :], mask=mask_m[:, None], other=0.0)
+        sb = tl.load(sb_ptr + offs_n[:, None] * K_SC + (ksb + offs_ks)[None, :], mask=mask_n[:, None], other=0.0)
+        acc = tl.dot_scaled(a, sa, "e2m1", b, sb, "e2m1", acc=acc)
+
+    bias = tl.load(bias_ptr + offs_n, mask=mask_n, other=0.0)[None, :].to(tl.float32)
+    y = acc + bias
+    y = 0.5 * y * (1.0 + tl.extra.cuda.libdevice.tanh(0.7978845608028654 * (y + 0.044715 * y * y * y)))
+
+    y16 = tl.reshape(y, (BLOCK_M, BLOCK_N // 16, 16))
+    amax = tl.max(tl.abs(y16), axis=2)
+    sc_e4m3 = tl.maximum(amax * (1.0 / 6.0), 1e-12).to(tl.float8e4nv)
+    inv_sc = 1.0 / tl.maximum(sc_e4m3.to(tl.float32), 1e-12)
+    yn = y16 * inv_sc[:, :, None]
+
+    lo, hi = tl.split(tl.reshape(yn, (BLOCK_M, BLOCK_N // 2, 2)))
+    packed = _pack_e2m1x2(lo, hi)
+
+    offs_op = pid_n * (BLOCK_N // 2) + tl.arange(0, BLOCK_N // 2)
+    offs_os = pid_n * (BLOCK_N // 16) + tl.arange(0, BLOCK_N // 16)
+    tl.store(out_ptr + offs_m[:, None] * (N // 2) + offs_op[None, :], packed, mask=mask_m[:, None])
+    tl.store(os_ptr + offs_m[:, None] * (N // 16) + offs_os[None, :], sc_e4m3, mask=mask_m[:, None])
+
+
+@triton.jit
+def _nvfp4_fc2_bias_add_kernel(
+    a_ptr,
+    b_ptr,
+    sa_ptr,
+    sb_ptr,
+    bias_ptr,
+    res_ptr,
+    out_ptr,
+    M,
+    N,
+    K_PACK,
+    K_SC,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_KP: tl.constexpr,
+    BLOCK_KS: tl.constexpr,
+    GROUP_M: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    num_pid_m = tl.cdiv(M, BLOCK_M)
+    num_pid_n = tl.cdiv(N, BLOCK_N)
+    num_pid_in_group = GROUP_M * num_pid_n
+    group_id = pid // num_pid_in_group
+    first_pid_m = group_id * GROUP_M
+    group_size_m = min(num_pid_m - first_pid_m, GROUP_M)
+    pid_m = first_pid_m + ((pid % num_pid_in_group) % group_size_m)
+    pid_n = (pid % num_pid_in_group) // group_size_m
+
+    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    offs_kp = tl.arange(0, BLOCK_KP)
+    offs_ks = tl.arange(0, BLOCK_KS)
+    mask_m = offs_m < M
+    mask_n = offs_n < N
+
+    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+    for kb in range(0, K_PACK, BLOCK_KP):
+        ksb = (kb // BLOCK_KP) * BLOCK_KS
+        a = tl.load(a_ptr + offs_m[:, None] * K_PACK + (kb + offs_kp)[None, :], mask=mask_m[:, None], other=0)
+        b = tl.load(b_ptr + offs_n[None, :] * K_PACK + (kb + offs_kp)[:, None], mask=mask_n[None, :], other=0)
+        sa = tl.load(sa_ptr + offs_m[:, None] * K_SC + (ksb + offs_ks)[None, :], mask=mask_m[:, None], other=0.0)
+        sb = tl.load(sb_ptr + offs_n[:, None] * K_SC + (ksb + offs_ks)[None, :], mask=mask_n[:, None], other=0.0)
+        acc = tl.dot_scaled(a, sa, "e2m1", b, sb, "e2m1", acc=acc)
+
+    bias = tl.load(bias_ptr + offs_n, mask=mask_n, other=0.0)[None, :].to(tl.float32)
+    res = tl.load(
+        res_ptr + offs_m[:, None] * N + offs_n[None, :],
+        mask=mask_m[:, None] & mask_n[None, :],
+        other=0.0,
+    ).to(tl.float32)
+    tl.store(
+        out_ptr + offs_m[:, None] * N + offs_n[None, :],
+        (acc + bias + res).to(tl.bfloat16),
+        mask=mask_m[:, None] & mask_n[None, :],
+    )
+
+
+class FusedHybridNVFP4TransformerBlock(FusedFP8TransformerBlock):
+    """FP8 attention + fused Triton NVFP4 (1x16 e4m3 + E2M1) FFN replacement block.
+
+    Keeps QKV/attention/output projection in FP8 for clean drum transients while running
+    the dominant 4x-wide FFN in native Blackwell NVFP4 via ``tl.dot_scaled`` and PTX packing.
+    """
+
+    def __init__(
+        self,
+        block: sep_mod.TransformerBlock,
+        rotary_cache: dict[tuple[int, torch.device], tuple[Tensor, Tensor]],
+    ) -> None:
+        super().__init__(block, rotary_cache)
+        fc1_p, fc1_s = _quantize_weight_nvfp4(block.feed_forward[1].weight)
+        self.register_buffer("fc1_p", fc1_p)
+        self.register_buffer("fc1_s", fc1_s)
+        fc2_p, fc2_s = _quantize_weight_nvfp4(block.feed_forward[3].weight)
+        self.register_buffer("fc2_p", fc2_p)
+        self.register_buffer("fc2_s", fc2_s)
+        # Free unused FP8 FFN weight buffers to save memory.
+        del self.fc1_w, self.fc1_sb, self.fc2_w, self.fc2_sb
+
+    def _run_ffn(self, x_mid: Tensor, m: int, dim: int, device: torch.device, row_warps: int) -> Tensor:
+        a_p = torch.empty((m, dim // 2), device=device, dtype=torch.uint8)
+        a_s = torch.empty((m, dim // 16), device=device, dtype=torch.float8_e4m3fn)
+        _rmsnorm_nvfp4_kernel[(m,)](
+            x_mid, self.ff_norm_w, a_p, a_s,
+            dim, x_mid.stride(0), a_p.stride(0), a_s.stride(0), self.eps,
+            BLOCK_K=self.block_k, num_warps=row_warps,
+        )
+        n1 = self.fc1_p.shape[0]
+        h_p = torch.empty((m, n1 // 2), device=device, dtype=torch.uint8)
+        h_s = torch.empty((m, n1 // 16), device=device, dtype=torch.float8_e4m3fn)
+        _nvfp4_fc1_gelu_kernel[(triton.cdiv(m, 128) * triton.cdiv(n1, 128),)](
+            a_p, self.fc1_p, a_s, self.fc1_s, self.fc1_b, h_p, h_s,
+            m, n1, dim // 2, dim // 16,
+            BLOCK_M=128, BLOCK_N=128, BLOCK_KP=64, BLOCK_KS=8, GROUP_M=8, num_stages=3, num_warps=4,
+        )
+        x_ff = torch.empty((m, dim), device=device, dtype=torch.bfloat16)
+        _nvfp4_fc2_bias_add_kernel[(triton.cdiv(m, 128) * triton.cdiv(dim, 128),)](
+            h_p, self.fc2_p, h_s, self.fc2_s, self.fc2_b, x_mid, x_ff,
+            m, dim, n1 // 2, n1 // 16,
+            BLOCK_M=128, BLOCK_N=128, BLOCK_KP=64, BLOCK_KS=8, GROUP_M=8, num_stages=3, num_warps=8,
+        )
+        return x_ff
+
+
 def convert_separator_to_fp8(separator: sep_mod.Separator) -> sep_mod.Separator:
     """Replaces axial transformer blocks and spectral attention of ``separator`` with fused Triton kernels."""
     rotary_cache: dict[tuple[int, torch.device], tuple[Tensor, Tensor]] = {}
     for layer in separator.layers:
         layer.time = FusedFP8TransformerBlock(layer.time, rotary_cache)
         layer.band = FusedFP8TransformerBlock(layer.band, rotary_cache)
+    separator.encoder.attention = TritonSpectralAttention(separator.encoder.attention)
+    separator.decoder.attention = TritonSpectralAttention(separator.decoder.attention)
+    return separator
+
+
+def convert_separator_to_nvfp4(separator: sep_mod.Separator) -> sep_mod.Separator:
+    """Replaces axial blocks with hybrid FP8-attention + NVFP4-FFN blocks and Triton spectral attention."""
+    rotary_cache: dict[tuple[int, torch.device], tuple[Tensor, Tensor]] = {}
+    for layer in separator.layers:
+        layer.time = FusedHybridNVFP4TransformerBlock(layer.time, rotary_cache)
+        layer.band = FusedHybridNVFP4TransformerBlock(layer.band, rotary_cache)
     separator.encoder.attention = TritonSpectralAttention(separator.encoder.attention)
     separator.decoder.attention = TritonSpectralAttention(separator.decoder.attention)
     return separator
