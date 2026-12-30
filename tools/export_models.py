@@ -570,23 +570,32 @@ def _csdr(ref: np.ndarray, est: np.ndarray, sr: int = SEP_SR) -> float | None:
     return float(np.median(vals)) if vals else None
 
 
-def verify_pack(pack_dir: Path, model_name: str, weights_dir: str, musdb_test: Path, n_songs: int = 3) -> None:
+def verify_pack(
+    pack_dir: Path,
+    model_name: str,
+    weights_dir: str,
+    musdb_test: Path,
+    n_songs: int = 3,
+    encoder_dir: Path | None = None,
+) -> None:
+    enc_dir = encoder_dir or pack_dir
     manifest = json.loads((pack_dir / "manifest.json").read_text())
     prec = manifest["precision"]
     np_dt = np.float16 if prec == "fp16" else np.float32
     spec = MODELS[model_name]
     enc_pt = load_pretrained(AudioEncoder, spec.encoder, spec.encoder_weights, device=torch.device("cpu"), dtype=torch.float32, weights_dir=weights_dir)
-    stem_key = next(iter(spec.separator_weights))
+    stems_in_pack = manifest["model"]["stems"]
+    stem_key = tuple(stems_in_pack)
     sep_pt = load_pretrained(Separator, spec.separator, spec.separator_weights[stem_key], device=torch.device("cpu"), dtype=torch.float32, weights_dir=weights_dir)
     enc_exp = ExportableEncoder(enc_pt).eval()
     sep_exp = ExportableSeparator(sep_pt).eval()
 
     sess_opts = ort.SessionOptions()
     sess_opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_BASIC
-    enc_sess = ort.InferenceSession(str(pack_dir / "encoder.onnx"), sess_opts, providers=["CPUExecutionProvider"])
+    enc_sess = ort.InferenceSession(str(enc_dir / "encoder.onnx"), sess_opts, providers=["CPUExecutionProvider"])
     sep_sess = ort.InferenceSession(str(pack_dir / "separator.onnx"), sess_opts, providers=["CPUExecutionProvider"])
 
-    print(f"\n=== Verifying {pack_dir} ({prec}) via ONNX Runtime CPU ===")
+    print(f"\n=== Verifying {pack_dir} ({prec}, enc={enc_dir.name}) via ONNX Runtime CPU ===")
     # 1. Edge cases: pure silence (tests FP32 RMSNorm eps=1e-24!) & high-amplitude (tests sum(x^2)>65504 overflow!)
     for tag, val in (("silence", 0.0), ("high_amp", 10.0)):
         mel_e = np.full((1, 1, ENC_MEL_FRAMES, N_MELS), val, dtype=np_dt)
@@ -639,10 +648,13 @@ def verify_pack(pack_dir: Path, model_name: str, weights_dir: str, musdb_test: P
             m_ox = sep_sess.run(None, feed)[0]
             mask_snrs.append(_snr_db(m_ref, m_ox))
 
-            # Compare vocals stem cSDR
-            gt_v, _ = load_audio(sd / "vocals.wav")
+            # Compare target stem cSDR (dereverb has no dry ground-truth stem in MUSDB18-HQ)
+            target_stem = "vocals" if "vocals" in manifest["model"]["stem_channel_index"] else manifest["model"]["stems"][0]
+            if model_name == "dereverb-v1-Large":
+                continue
+            gt_v, _ = load_audio(sd / f"{target_stem}.wav")
             gt_v = gt_v[:, off : off + CHUNK_LEN].numpy().T
-            v_idx = manifest["model"]["stem_channel_index"]["vocals"]
+            v_idx = manifest["model"]["stem_channel_index"][target_stem]
 
             def reconstruct(masks_arr):
                 mt = torch.from_numpy(masks_arr.astype(np.float32)) if isinstance(masks_arr, np.ndarray) else masks_arr.float()
@@ -659,13 +671,18 @@ def verify_pack(pack_dir: Path, model_name: str, weights_dir: str, musdb_test: P
 
     print(f"  Encoder  vs PyTorch: SNR={np.mean(enc_snrs):.2f} dB | cos={np.mean(enc_coss):.6f}")
     print(f"  Masks    vs PyTorch: SNR={np.mean(mask_snrs):.2f} dB")
-    print(f"  Vocals   med-cSDR  : PyTorch={np.median(pt_cs):.2f} dB | ONNX={np.median(ox_cs):.2f} dB | delta={np.median(ox_cs)-np.median(pt_cs):+.3f} dB")
+    if pt_cs and ox_cs:
+        lbl = "vocals" if "vocals" in manifest["model"]["stem_channel_index"] else manifest["model"]["stems"][0]
+        print(f"  {lbl:8s} med-cSDR  : PyTorch={np.median(pt_cs):.2f} dB | ONNX={np.median(ox_cs):.2f} dB | delta={np.median(ox_cs)-np.median(pt_cs):+.3f} dB")
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Export stem-fission models to ONNX (External Data) + manifest v1.")
     parser.add_argument("--model", choices=MODELS, default="v1-Small")
     parser.add_argument("--stem", choices=("vocals", "drums", "bass"), default="vocals", help="for v1-Large only")
+    parser.add_argument("--role", choices=("combined", "encoder", "separator"), default="combined")
+    parser.add_argument("--requires-encoder", default=None, help="pack_id of shared encoder pack when --role separator")
+    parser.add_argument("--encoder-dir", type=Path, default=None, help="directory of shared encoder pack for --verify")
     parser.add_argument("--precision", choices=("fp16", "fp32"), default="fp16")
     parser.add_argument("--weights-dir", default="/data/stem-fission")
     parser.add_argument("--output-dir", type=Path, required=True)
@@ -677,44 +694,58 @@ def main() -> None:
     args = parser.parse_args()
 
     if args.verify_only:
-        verify_pack(args.output_dir, args.model, args.weights_dir, args.musdb_test, n_songs=args.verify_songs)
+        verify_pack(args.output_dir, args.model, args.weights_dir, args.musdb_test, n_songs=args.verify_songs, encoder_dir=args.encoder_dir)
         return
 
     spec = MODELS[args.model]
     args.output_dir.mkdir(parents=True, exist_ok=True)
-    enc_pt = load_pretrained(AudioEncoder, spec.encoder, spec.encoder_weights, device=torch.device("cpu"), dtype=torch.float32, weights_dir=args.weights_dir)
-    enc_exp = ExportableEncoder(enc_pt).eval()
-    dummy_mel = torch.randn(1, 1, ENC_MEL_FRAMES, N_MELS, dtype=torch.float32)
-
-    _export_module_to_onnx(
-        enc_exp, (dummy_mel,), ["mel"], ["features"], args.output_dir / "encoder.onnx", args.precision
-    )
-
     stem_key = (args.stem,) if args.model == "v1-Large" else next(iter(spec.separator_weights))
-    sep_pt = load_pretrained(Separator, spec.separator, spec.separator_weights[stem_key], device=torch.device("cpu"), dtype=torch.float32, weights_dir=args.weights_dir)
-    sep_exp = ExportableSeparator(sep_pt).eval()
-    dummy_spec = torch.randn(1, 2 * CHANNELS * sep_pt.inputs, SEP_FRAMES, N_FREQS, dtype=torch.float32)
-    dummy_feats = torch.randn(1, ENC_FRAMES, spec.separator.feature_layers, FEATURE_DIM, dtype=torch.float32)
-    if sep_exp.is_iterative:
-        dummy_pe = sep_pt.pass_embedding[0:1].detach().float()
-        _export_module_to_onnx(
-            sep_exp, (dummy_spec, dummy_feats, dummy_pe), ["spec_in", "features", "pass_emb"], ["masks"],
-            args.output_dir / "separator.onnx", args.precision,
-        )
-        pe_arr = sep_pt.pass_embedding.detach().cpu().float().numpy()
-        pe_file = "pass_embeddings.bin"
-        pe_arr.tofile(args.output_dir / pe_file)
-        pe_shape = list(pe_arr.shape)
-    else:
-        _export_module_to_onnx(
-            sep_exp, (dummy_spec, dummy_feats), ["spec_in", "features"], ["masks"],
-            args.output_dir / "separator.onnx", args.precision,
-        )
-        pe_file, pe_shape = None, None
+    pe_file, pe_shape = None, None
 
-    pack_id = f"{args.model.lower()}-onnx-{args.precision}-v1.0.0"
+    if args.role in ("combined", "encoder"):
+        enc_pt = load_pretrained(AudioEncoder, spec.encoder, spec.encoder_weights, device=torch.device("cpu"), dtype=torch.float32, weights_dir=args.weights_dir)
+        enc_exp = ExportableEncoder(enc_pt).eval()
+        dummy_mel = torch.randn(1, 1, ENC_MEL_FRAMES, N_MELS, dtype=torch.float32)
+        _export_module_to_onnx(
+            enc_exp, (dummy_mel,), ["mel"], ["features"], args.output_dir / "encoder.onnx", args.precision
+        )
+        del enc_pt, enc_exp
+
+    if args.role in ("combined", "separator"):
+        sep_pt = load_pretrained(Separator, spec.separator, spec.separator_weights[stem_key], device=torch.device("cpu"), dtype=torch.float32, weights_dir=args.weights_dir)
+        sep_exp = ExportableSeparator(sep_pt).eval()
+        dummy_spec = torch.randn(1, 2 * CHANNELS * sep_pt.inputs, SEP_FRAMES, N_FREQS, dtype=torch.float32)
+        dummy_feats = torch.randn(1, ENC_FRAMES, spec.separator.feature_layers, FEATURE_DIM, dtype=torch.float32)
+        if sep_exp.is_iterative:
+            dummy_pe = sep_pt.pass_embedding[0:1].detach().float()
+            _export_module_to_onnx(
+                sep_exp, (dummy_spec, dummy_feats, dummy_pe), ["spec_in", "features", "pass_emb"], ["masks"],
+                args.output_dir / "separator.onnx", args.precision,
+            )
+            pe_arr = sep_pt.pass_embedding.detach().cpu().float().numpy()
+            pe_file = "pass_embeddings.bin"
+            pe_arr.tofile(args.output_dir / pe_file)
+            pe_shape = list(pe_arr.shape)
+        else:
+            _export_module_to_onnx(
+                sep_exp, (dummy_spec, dummy_feats), ["spec_in", "features"], ["masks"],
+                args.output_dir / "separator.onnx", args.precision,
+            )
+        del sep_pt, sep_exp
+
+    if args.role == "encoder":
+        pack_id = f"{args.model.lower()}-encoder-onnx-{args.precision}-v1.0.0"
+        manifest_stems: list[str] = []
+    elif args.role == "separator":
+        pack_id = f"{args.model.lower()}-sep-{args.stem}-onnx-{args.precision}-v1.0.0"
+        manifest_stems = list(stem_key)
+    else:
+        pack_id = f"{args.model.lower()}-onnx-{args.precision}-v1.0.0"
+        manifest_stems = list(stem_key)
+
     _write_manifest_and_licenses(
-        args.output_dir, pack_id, "combined", args.model, args.precision, list(stem_key),
+        args.output_dir, pack_id, args.role, args.model, args.precision, manifest_stems,
+        requires_encoder=args.requires_encoder,
         pass_embeddings_file=pe_file, pass_embeddings_shape=pe_shape,
     )
 
@@ -722,8 +753,8 @@ def main() -> None:
         songs = sorted(p for p in args.musdb_test.iterdir() if p.is_dir())
         _export_dsp_gold_vectors(args.export_gold, songs[0] / "mixture.wav")
 
-    if args.verify:
-        verify_pack(args.output_dir, args.model, args.weights_dir, args.musdb_test, n_songs=args.verify_songs)
+    if args.verify and args.role != "encoder":
+        verify_pack(args.output_dir, args.model, args.weights_dir, args.musdb_test, n_songs=args.verify_songs, encoder_dir=args.encoder_dir)
 
 
 if __name__ == "__main__":
