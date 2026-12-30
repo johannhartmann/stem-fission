@@ -103,7 +103,7 @@ flowchart TD
 | Host ↔ Core Resampling | Bei `host_sr != 44100` (`48 kHz`, `96 kHz`): `sinc_interp_kaiser` (`lowpass_filter_width=64`, `rolloff=0.95`, `beta=14.77`, `float32`). |
 | Chunking & Edge-Handling | `CHUNK_LEN = 352800`, `fade = 88200`, `hop = 264600`. Lineare Fade-Rampen wie `StemSeparator._window()`. Letzter kurzer Clip-Chunk (Offline): `reflect` bei `len > CHUNK_LEN / 2`, sonst zero-pad auf `352800`, danach trimmen. |
 | Encoder-Downmix | `v1-Large`/`v1-Small`: `mean(L, R)`. `dereverb-v1-Large`: lauterer Kanal (`argmax(sum(x^2))`, `loudest_channel=True`). |
-| Encoder-Resample | `44100 Hz → 24000 Hz` (`192000` Samples), `sinc_interp_kaiser`. |
+| Encoder-Resample | `44100 Hz → 24000 Hz` (`192000` Samples), **`sinc_interp_hann`** (`lowpass_filter_width=6`, `rolloff=0.99` — `torchaudio`-Defaults aus `encoder.py`, **nicht** `sinc_interp_kaiser`!). |
 | Log-Mel-Spektrogramm | Reflect-Pad `392` links/rechts → `192784`. `N_FFT=1024`, `HOP=240`, `center=False`, Hann-Window → `800` Frames. `mag = sqrt(re^2 + im^2 + 1e-9)`. Slaney-Filterbank (`128`, `0..12000 Hz`, norm=`slaney`). Norm: `(log(max(mel, 1e-5)) - (-4.089994845986366)) / 2.0242277159094813`. |
 | Separator-STFT | `N_FFT=2048`, `HOP=441`, `center=True` (Reflect-Pad `1024` links/rechts), Hann-Window → **`801` Frames × `1025` Bins**. Re/Im als separate reelle Kanäle. |
 | Komplexe Maskierung | `v1-Large` (`is_iterative=true`): Start `estimates = mix / 2` für `(target, rest)`. Pro Pass: komplexe Multiplikation über `inputs=2`, `iSTFT(length=352800)`, Mixture-Consistency `est += (mix - sum(est)) / 2`. `v1-Small`/`dereverb`: `inputs=1`, nur der gewählte **`stem_channel_index`** wird `iSTFT`-rekonstruiert (**−75 % iSTFT bei `v1-Small`**). Optional `dereverb`: `reverb = mix - vocals`. |
